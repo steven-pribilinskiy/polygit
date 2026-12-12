@@ -272,6 +272,9 @@ impl AppState {
     }
 
     pub fn selected_repo_index(&self) -> Option<usize> {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.selected_repo_index;
+        }
         match self.visible_rows().get(self.selected) {
             Some(ListRow::Repo { repo_idx, .. }) => Some(*repo_idx),
             _ => None,

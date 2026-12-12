@@ -23,6 +23,7 @@ mod profile;
 mod relocate;
 mod render;
 mod select;
+mod terminal_input;
 mod theme;
 mod timeago;
 mod treeview;
@@ -38,16 +39,14 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
-    PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
-    LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use terminal_input::TerminalInput;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::{Frame, Terminal};
@@ -480,28 +479,18 @@ async fn watch_for_releases(app_state: Arc<Mutex<AppState>>) {
     }
 }
 
-/// For the Auto theme, re-detect dark/light from the tty-safe sources every few seconds so an OS
-/// light↔dark switch re-themes live (the render loop redraws every tick). Detection runs on a
-/// blocking thread (it may shell out to `reg.exe`/`defaults`); the `AppState` lock is held only
-/// to read `theme` and write `auto_dark`, never across `.await`.
-async fn watch_theme(app_state: Arc<Mutex<AppState>>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(3));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        if app_state.lock().unwrap().theme != app::Theme::Auto {
-            continue;
-        }
-        if let Ok(Some(dark)) =
-            tokio::task::spawn_blocking(theme::detect_dark_background_runtime).await
-        {
-            app_state.lock().unwrap().auto_dark = dark;
-        }
+/// Open a URL in the user's browser via the first available opener, off the UI thread so PATH
+/// probing / process spawning never stalls the event loop.
+pub(crate) fn open_url(url: &str) {
+    let owned = url.to_string();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || open_url_blocking(&owned));
+    } else {
+        open_url_blocking(&owned);
     }
 }
 
-/// Open a URL in the user's browser via the first available opener, detached.
-pub(crate) fn open_url(url: &str) {
+fn open_url_blocking(url: &str) {
     let mut candidates: Vec<String> = Vec::new();
     if let Ok(browser) = std::env::var("BROWSER") {
         if !browser.is_empty() {
@@ -537,11 +526,21 @@ pub(crate) fn open_url(url: &str) {
     }
 }
 
-/// Copy text to the system clipboard via the first available tool, writing to its stdin.
+/// Copy text to the system clipboard off the UI thread so `clip.exe`/`wl-copy`/`xclip`/`pbcopy`
+/// and `child.wait()` never stall the event loop.
+fn copy_to_clipboard(text: &str) {
+    let owned = text.to_string();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || copy_to_clipboard_blocking(&owned));
+    } else {
+        copy_to_clipboard_blocking(&owned);
+    }
+}
+
 /// `clip.exe` (Windows, reachable under WSL) is tried first and fed **UTF-16LE** — it otherwise
 /// mangles non-ASCII (e.g. `•` → `ΓÇó`) because it reads stdin as the OEM code page. The Unix
 /// tools take UTF-8.
-fn copy_to_clipboard(text: &str) {
+fn copy_to_clipboard_blocking(text: &str) {
     use std::io::Write;
     // (tool, args, encode_as_utf16le)
     let tools: [(&str, &[&str], bool); 4] = [
@@ -595,6 +594,7 @@ fn reexec(exe: &std::path::Path, args: &[std::ffi::OsString]) -> std::io::Error 
 /// overrides the built command verbatim (escape hatch for custom invocations).
 fn launch_claude(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    input: &mut TerminalInput,
     path: &std::path::Path,
     agent: app::ClaudeAgent,
     skip_permissions: bool,
@@ -611,7 +611,7 @@ fn launch_claude(
         }
     };
 
-    pop_key_enhancement(terminal);
+    input.suspend();
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
     terminal.show_cursor()?;
@@ -637,7 +637,7 @@ fn launch_claude(
 
     enable_raw_mode()?;
     execute!(terminal.backend_mut(), EnterAlternateScreen, EnableMouseCapture)?;
-    push_key_enhancement(terminal);
+    input.resume()?;
     terminal.clear()?;
     Ok(())
 }
@@ -658,9 +658,10 @@ fn lazygit_available() -> bool {
 /// (mirrors `launch_claude`).
 fn launch_lazygit(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    input: &mut TerminalInput,
     path: &std::path::Path,
 ) -> Result<()> {
-    pop_key_enhancement(terminal);
+    input.suspend();
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
     terminal.show_cursor()?;
@@ -669,25 +670,9 @@ fn launch_lazygit(
 
     enable_raw_mode()?;
     execute!(terminal.backend_mut(), EnterAlternateScreen, EnableMouseCapture)?;
-    push_key_enhancement(terminal);
+    input.resume()?;
     terminal.clear()?;
     Ok(())
-}
-
-/// Push the Kitty keyboard protocol flags when the terminal supports them, so modified keys
-/// (notably Shift+Enter) are reported with their modifier instead of as a bare Enter, and bare
-/// modifier presses (Shift/Ctrl/Alt/Super) arrive as their own key events for the keyboard viewer.
-/// Best-effort — a no-op on terminals without support.
-fn push_key_enhancement(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
-    if supports_keyboard_enhancement().unwrap_or(false) {
-        let _ = execute!(
-            terminal.backend_mut(),
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-            )
-        );
-    }
 }
 
 /// The synthetic key event a clicked footer hint injects, so a click runs the same handler as
@@ -695,6 +680,7 @@ fn push_key_enhancement(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
 fn hint_key_event(hint: app::HintKey) -> KeyEvent {
     match hint {
         app::HintKey::Char(ch) => KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        app::HintKey::Ctrl(ch) => KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
         app::HintKey::Enter => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         app::HintKey::ShiftEnter => KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
         app::HintKey::Tab => KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
@@ -741,13 +727,6 @@ fn pane_for_digit(digit: char) -> Pane {
 }
 
 /// Pop the keyboard enhancement flags pushed by `push_key_enhancement`.
-fn pop_key_enhancement(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
-    if supports_keyboard_enhancement().unwrap_or(false) {
-        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-    }
-}
-
-
 /// Apply a command triggered by key OR by clicking its status-bar hint. Returns
 /// `Some(exit_code)` when the command should quit the app. `pending_claude`/`pending_lazygit`
 /// are the event loop's suspend-to-launch slots (picked up at the top of the next iteration).
@@ -1499,6 +1478,10 @@ fn pick_workspace() -> Result<Option<(String, Vec<PathBuf>)>> {
     names.sort();
 
     enable_raw_mode()?;
+    let mut input = TerminalInput::open(tuilith::background::Reading {
+        mode: tuilith::theme::Mode::Dark,
+        source: tuilith::background::Source::Nobody,
+    })?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
@@ -1506,7 +1489,7 @@ fn pick_workspace() -> Result<Option<(String, Vec<PathBuf>)>> {
     let mut selected = 0usize;
     let outcome = loop {
         terminal.draw(|frame| render_workspace_picker(frame, &names, &workspaces, selected))?;
-        if let Event::Key(key) = event::read()? {
+        if let Some(Event::Key(key)) = input.next(Duration::from_secs(60))? {
             if key.kind != KeyEventKind::Press {
                 continue;
             }
@@ -1531,6 +1514,7 @@ fn pick_workspace() -> Result<Option<(String, Vec<PathBuf>)>> {
         }
     };
 
+    drop(input);
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     Ok(outcome)
@@ -1607,9 +1591,11 @@ async fn run_tui(
 
     // Detect the terminal background for Theme::Auto — must happen before raw mode /
     // the alternate screen (the OSC query reads its reply from the tty itself).
-    let auto_dark = theme::detect_dark_background();
+    let reading = tuilith::background::read();
+    let auto_dark = reading.mode == tuilith::theme::Mode::Dark;
 
     let app_state = Arc::new(Mutex::new(AppState::new(Vec::new(), jobs_override, auto_dark)));
+    app_state.lock().unwrap().auto_source = reading.source;
     // The setting (or `-j`) resolved to this many workers; the rest of setup uses the resolved value.
     let max_jobs = app_state.lock().unwrap().max_jobs;
     // Persist the current version now so the "What's New" modal (raised when this build is newer
@@ -1636,15 +1622,14 @@ async fn run_tui(
         app.icon_style
     };
 
-    // Set up terminal
+    // Set up terminal and the single terminal reader (tuilith::input::EventStream + Follower).
     enable_raw_mode()?;
+    let mut input = TerminalInput::open(reading)?;
 
-    // Measure the terminal's own round-trip BEFORE the alternate screen and before any other
-    // reader touches stdin — a DSR reply arriving after the event loop starts would be swallowed
-    // by it. This is the floor on how fast this emulator can acknowledge anything, so it tells a
-    // slow terminal apart from slow rendering.
+    // Measure the terminal's own round-trip BEFORE the alternate screen and BEFORE starting the
+    // follower so no follower query is in flight while waiting for the DSR reply.
     if perf_from_launch {
-        let rtt = perf::probe_terminal_rtt(Duration::from_millis(250));
+        let rtt = input.probe_rtt(Duration::from_millis(250));
         let mut app = app_state.lock().unwrap();
         app.perf.enable();
         app.perf.terminal_rtt = rtt;
@@ -1654,11 +1639,14 @@ async fn run_tui(
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    push_key_enhancement(&mut terminal);
+    input.enter()?;
 
-    // Ensure terminal is restored on panic
+    // Ensure terminal is restored on panic — including switching off mode-2031 colour-scheme
+    // reports so the shell does not receive reports after a crash.
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        let _ = io::stdout().write_all(tuilith::follow::DISABLE.as_bytes());
+        let _ = io::stdout().write_all(b"\x1b[?1003l");
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
@@ -1696,20 +1684,22 @@ async fn run_tui(
     // Watch the binary on disk for a newer build (drives the reload notice).
     tokio::spawn(watch_for_new_build(Arc::clone(&app_state)));
     tokio::spawn(watch_for_releases(Arc::clone(&app_state)));
-    tokio::spawn(watch_theme(Arc::clone(&app_state)));
 
-    let exit_code = run_event_loop(&mut terminal, Arc::clone(&app_state)).await?;
+    let exit_code = run_event_loop(&mut terminal, &mut input, Arc::clone(&app_state)).await?;
 
-    // Persist UI preferences (columns, info state, splitter) and the status cache for next run.
+    // Persist UI preferences (columns, info state, splitter) and caches, then wait synchronously
+    // for the background persistence worker so nothing is lost on exit or reload.
     {
         let mut app = app_state.lock().unwrap();
         app.save_state();
         app.flush_cache(now_unix());
         app.flush_pr_cache();
     }
+    persist::flush_sync();
 
-    // Restore terminal
-    pop_key_enhancement(&mut terminal);
+    // Restore terminal: suspend pops keyboard flags and writes follow::DISABLE before leaving alt screen.
+    input.suspend();
+    drop(input);
     // Disable all-motion mouse tracking (hover effects) — DisableMouseCapture doesn't cover 1003.
     let _ = terminal.backend_mut().write_all(b"\x1b[?1003l");
     disable_raw_mode()?;
@@ -1795,17 +1785,111 @@ fn emit_report(report: &str, profile_out: Option<&std::path::Path>) -> Result<()
     Ok(())
 }
 
-/// Main event loop: renders UI and handles keyboard input.
-/// Upper bound on how many superseded mouse-motion reports one poll may drain before rendering.
+/// Upper bound on how many superseded mouse-motion or drag reports one poll may drain before rendering.
 /// Without a cap, a terminal producing motion faster than we render could keep the loop draining
 /// forever and never draw — the highlight would stop moving entirely, which is worse than lag.
 const MOTION_COALESCE_CAP: usize = 128;
 
+/// Upper bound on how many queued burst input events (e.g. rapid key repeats or wheel ticks)
+/// drain ahead of the next render so input never falls behind while preventing render starvation.
+const EVENT_DRAIN_CAP: usize = 32;
+
+/// Coalesce consecutive bare `Moved` or identical-button `Drag` events, returning the newest event
+/// and how many superseded reports were dropped. Any non-coalesceable follow-up event is preserved
+/// (pushed back onto `input` for `Drag`, or returned directly when a click supersedes bare `Moved`).
+fn coalesce_mouse_event(
+    mut event: Event,
+    input: &mut TerminalInput,
+    coalesce_motion: bool,
+) -> Result<(Event, usize)> {
+    let mut dropped = 0_usize;
+    if !coalesce_motion {
+        return Ok((event, 0));
+    }
+    while dropped < MOTION_COALESCE_CAP {
+        let is_moved = matches!(event, Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, .. }));
+        let drag_btn = match event {
+            Event::Mouse(MouseEvent { kind: MouseEventKind::Drag(btn), .. }) => Some(btn),
+            _ => None,
+        };
+        if !is_moved && drag_btn.is_none() {
+            break;
+        }
+        let Some(next) = input.next(Duration::ZERO)? else {
+            break;
+        };
+        if is_moved {
+            // Any newer event supersedes bare cursor motion; if `next` is a click/key/wheel,
+            // replacing `event` ends the loop on the next check without losing `next`.
+            event = next;
+            dropped += 1;
+        } else if let Some(btn) = drag_btn {
+            if matches!(next, Event::Mouse(MouseEvent { kind: MouseEventKind::Drag(b), .. }) if b == btn)
+            {
+                event = next;
+                dropped += 1;
+            } else {
+                // Keep the final drag coordinate AND deliver the follow-up (e.g. `Up`) next.
+                input.push_front(next);
+                break;
+            }
+        }
+    }
+    Ok((event, dropped))
+}
+
+/// Whether `event` is safe to dispatch in a pre-render burst without needing freshly-captured
+/// click-region geometry (keys, wheel, resize, bare motion, drags). Mouse button Down/Up always
+/// wait for a fresh render so hit-testing sees up-to-date layout rects.
+fn is_burst_drainable(event: &Event) -> bool {
+    match event {
+        Event::Key(_) | Event::Resize(_, _) | Event::Paste(_) => true,
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Moved
+                | MouseEventKind::Drag(_)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a key event is a navigation keypress (recorded into `LightStage::Nav` as well as `Keyboard`).
+fn is_nav_key(key: &KeyEvent) -> bool {
+    matches!(
+        key.code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char('j' | 'k' | 'h' | 'l' | 'g' | 'G')
+    )
+}
+
+/// Lock-free RAII timer that records a stage duration into `LightTelemetry` on every loop exit
+/// path (including early `continue;` arms inside the large event match).
+struct StageTimer<'a>(&'a perf::LightTelemetry, perf::LightStage, Instant);
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        self.0.record(self.1, self.2.elapsed());
+    }
+}
+
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    input: &mut TerminalInput,
     app_state: Arc<Mutex<AppState>>,
 ) -> Result<i32> {
     let mut tick: u64 = 0;
+    let light_telemetry = Arc::clone(&app_state.lock().unwrap().perf.light);
+    let mut first_frame_drawn = false;
+    let mut burst_events: usize = 0;
+    let mut burst_allow_drain = false;
 
     // Track which repos to retry
     let mut retry_queue: Vec<usize> = Vec::new();
@@ -1874,13 +1958,51 @@ async fn run_event_loop(
     loop {
         let iter_started = Instant::now();
 
+        // Priority input burst drain: if we just handled a burst-safe event (nav key, typing,
+        // wheel, motion, drag) and another burst-safe event is ALREADY queued in the tty buffer,
+        // dispatch it immediately BEFORE doing housekeeping ticks or a redundant intermediate
+        // `terminal.draw`. Mouse clicks (Down/Up) wait for a fresh render so hit-testing always
+        // sees up-to-date geometry. Capped at `EVENT_DRAIN_CAP` so rendering can never starve.
+        let mut coalesced_motion = 0_usize;
+        let next_event = if first_frame_drawn
+            && burst_allow_drain
+            && burst_events < EVENT_DRAIN_CAP
+            && pending_claude.is_none()
+            && pending_lazygit.is_none()
+            && !pending_repaint
+            && pending_pr_view.is_none()
+            && pending_pr_web.is_none()
+            && !pending_coverage
+            && !pending_coverage_clone
+            && retry_queue.is_empty()
+            && synthetic_keys.is_empty()
+        {
+            if let Some(ev) = input.next(Duration::ZERO)? {
+                if is_burst_drainable(&ev) {
+                    let (ev, dropped) = coalesce_mouse_event(ev, input, coalesce_motion)?;
+                    coalesced_motion = dropped;
+                    Some(ev)
+                } else {
+                    input.push_front(ev);
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let next_event = if next_event.is_some() {
+            next_event
+        } else {
         // Suspend the TUI and run claude code when requested (set by a key/click last iteration).
         if let Some(path) = pending_claude.take() {
             let (agent, skip) = {
                 let app = app_state.lock().unwrap();
                 (app.claude_agent, app.claude_skip_permissions)
             };
-            launch_claude(terminal, &path, agent, skip)?;
+            launch_claude(terminal, input, &path, agent, skip)?;
         }
 
         // Force a full terminal repaint (`Ctrl+L` / the `^L repaint` footer chip): clears stale or
@@ -1920,7 +2042,7 @@ async fn run_event_loop(
         // Suspend the TUI and run lazygit when requested, or note that it isn't installed.
         if let Some(path) = pending_lazygit.take() {
             if lazygit_available() {
-                launch_lazygit(terminal, &path)?;
+                launch_lazygit(terminal, input, &path)?;
             } else {
                 let mut app = app_state.lock().unwrap();
                 if app.repo_page.is_some() {
@@ -1941,19 +2063,21 @@ async fn run_event_loop(
             return Ok(RELOAD_EXIT);
         }
 
+        // Ask the terminal (or desktop fallback) for its light/dark when due; replies arrive
+        // through `input.next` and update `auto_dark` / `auto_source` below.
+        input.tick();
+
         // Update the "all done" edge. Selection is never moved automatically — it stays wherever
         // the user put it (no follow-the-running-repo, no jump-to-Result-when-complete).
         {
             let mut app = app_state.lock().unwrap();
-            // Don't settle until the walker has finished AND found at least one repo — an empty
-            // `all(...)` is vacuously true, which would otherwise freeze the timer at 0 repos.
-            // When auto-pull was suppressed, idle/cached repos that were never pulled count as
-            // settled (we wait only for any *manual* pull in flight), so the timer freezes and
-            // the Result row renders instead of hanging on Queued repos.
-            let suppressed = app.auto_pull_suppressed;
-            let all_done = app.discovery_done
-                && !app.repos.is_empty()
-                && app.repos.iter().all(|repo| {
+            app.auto_dark = input.dark();
+            app.auto_source = input.reading().source;
+            // Short-circuit once settled: when `app.all_done` is already true, skip the O(N)
+            // per-repo mutex scan completely (re-armed whenever a retry/refetch batch starts).
+            if !app.all_done && app.discovery_done && !app.repos.is_empty() {
+                let suppressed = app.auto_pull_suppressed;
+                let all_done = app.repos.iter().all(|repo| {
                     let status = &repo.lock().unwrap().status;
                     if suppressed {
                         !status.is_running()
@@ -1962,12 +2086,13 @@ async fn run_event_loop(
                     }
                 });
 
-            if all_done && !app.all_done {
-                app.all_done = true;
-                app.finished_elapsed = Some(app.start.elapsed());
-                // Persist each repo's fresh terminal status so the next launch shows it instantly.
-                app.flush_cache(now_unix());
-                app.flush_pr_cache();
+                if all_done {
+                    app.all_done = true;
+                    app.finished_elapsed = Some(app.start.elapsed());
+                    // Persist each repo's fresh terminal status asynchronously off the UI thread.
+                    app.flush_cache(now_unix());
+                    app.flush_pr_cache();
+                }
             }
         }
 
@@ -2122,9 +2247,19 @@ async fn run_event_loop(
             };
             let settings_tip = if app.show_settings {
                 app.hover.and_then(|(col, row)| {
-                    app.settings_hit_at(col, row)
-                        .and_then(|(setting_row, option)| AppState::settings_tip(setting_row, option))
-                        .map(str::to_string)
+                    app.settings_hit_at(col, row).and_then(|(setting_row, option)| {
+                        let tip = AppState::settings_tip(setting_row, option)?;
+                        // The Theme row says what `auto` currently resolves to and which signal
+                        // decided it, so a fallback guess is never mistaken for an observation.
+                        if option.is_none() && setting_row == crate::app::settings_row("Theme") {
+                            let mode = if app.auto_dark { "dark" } else { "light" };
+                            return Some(format!(
+                                "{tip} · auto is showing {mode} (from {})",
+                                app.auto_source.label()
+                            ));
+                        }
+                        Some(tip.to_string())
+                    })
                 })
             } else {
                 None
@@ -2229,15 +2364,12 @@ async fn run_event_loop(
                     }
                 }
             }
-            // Periodic local branch/status refresh (no pull) when enabled — interval scales with
-            // the repo count; held off while any pull is in flight.
-            if app.branch_check == app::BranchCheck::Auto
-                && app.discovery_done
-                && !app.any_pull_running()
-            {
+            // Periodic local branch/status refresh (no pull) when enabled — check the timer
+            // BEFORE scanning repos (`any_pull_running`), so idle ticks do zero repo locking.
+            if app.branch_check == app::BranchCheck::Auto && app.discovery_done {
                 let interval =
                     Duration::from_secs(AppState::branch_check_interval_secs(app.repos.len()));
-                if last_branch_check.elapsed() >= interval {
+                if last_branch_check.elapsed() >= interval && !app.any_pull_running() {
                     last_branch_check = Instant::now();
                     tokio::spawn(run_all_details(app.repos.clone(), app.max_jobs, true));
                 }
@@ -2257,8 +2389,11 @@ async fn run_event_loop(
             let perf_on = app.perf.enabled;
             let draw_started = Instant::now();
             terminal.draw(|frame| render::render(frame, &mut app, tick))?;
+            let whole = draw_started.elapsed();
+            let iter = iter_started.elapsed();
+            light_telemetry.record(perf::LightStage::Tick, iter.saturating_sub(whole));
             if perf_on {
-                let whole = draw_started.elapsed();
+                let self_started = Instant::now();
                 // `render::render` recorded THIS frame's build and overlay times. The overlay is
                 // drawn inside the same `draw` call, so billing it to the remainder would charge
                 // the panel's own cost to the emulator — the one channel the verdict reads to
@@ -2269,45 +2404,26 @@ async fn run_event_loop(
                 app.perf.flush.record(flush_took);
                 app.perf.observe_frame(Instant::now(), frame_took, flush_took);
                 app.perf.frame_done(Instant::now());
-                let iter = iter_started.elapsed();
                 app.perf.upkeep.record(iter.saturating_sub(whole));
                 app.perf.iter.record(iter);
+                app.perf.record_self_overhead(self_started.elapsed());
             }
         }
+        first_frame_drawn = true;
+        burst_events = 0;
 
         // Handle events with a short timeout for animation. A clicked footer hint queues a
         // synthetic key, drained here before polling real input so it dispatches identically.
         let poll_timeout = Duration::from_millis(50);
-        // How many superseded motion reports the poll below discarded. Recorded by the mouse
-        // handler, which already holds the `AppState` lock — taking it again here just to write a
-        // counter would add lock contention to the very path being measured.
-        let mut coalesced_motion = 0_usize;
-        let next_event = if let Some(key) = synthetic_keys.pop_front() {
+        if let Some(key) = synthetic_keys.pop_front() {
             Some(Event::Key(key))
-        } else if event::poll(poll_timeout)? {
-            let mut event = event::read()?;
-            // Bare cursor motion is the one input where only the NEWEST report can matter: every
-            // earlier position is superseded before its highlight could reach the screen. Left
-            // uncoalesced, the loop draws one full frame per report, so the highlight trails the
-            // cursor by (queued reports x frame time) — the sluggishness this instrumentation was
-            // added to find. Drain the run and keep the last, counting what was dropped.
-            //
-            // Only `Moved` is coalesced: a click, wheel or drag in the queue ends the run and is
-            // handled normally, so no action is ever lost. The cap bounds a pathological burst so
-            // draining can't starve the render.
-            let mut dropped = 0_usize;
-            while coalesce_motion
-                && dropped < MOTION_COALESCE_CAP
-                && matches!(event, Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, .. }))
-                && event::poll(Duration::ZERO)?
-            {
-                event = event::read()?;
-                dropped += 1;
-            }
+        } else if let Some(event) = input.next(poll_timeout)? {
+            let (event, dropped) = coalesce_mouse_event(event, input, coalesce_motion)?;
             coalesced_motion = dropped;
             Some(event)
         } else {
             None
+        }
         };
         if let Some(next_event) = next_event {
             // Every event counts, whatever its kind — key, click, wheel, drag, resize, paste.
@@ -2315,6 +2431,24 @@ async fn run_event_loop(
             // stream as `motion_read`, so `event/s` and `motion/s` were always the same number and
             // `backlog` described only coalescing. Drained by the next render.
             pending_event = Some((Instant::now(), coalesced_motion));
+            burst_events += 1;
+            burst_allow_drain = is_burst_drainable(&next_event);
+            let _stage_timer = match &next_event {
+                Event::Key(_) => Some(StageTimer(&light_telemetry, perf::LightStage::Keyboard, Instant::now())),
+                Event::Mouse(_) => Some(StageTimer(&light_telemetry, perf::LightStage::Mouse, Instant::now())),
+                _ => None,
+            };
+            let _nav_timer = match &next_event {
+                Event::Key(key) if is_nav_key(key) => {
+                    Some(StageTimer(&light_telemetry, perf::LightStage::Nav, Instant::now()))
+                }
+                Event::Mouse(mouse)
+                    if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+                {
+                    Some(StageTimer(&light_telemetry, perf::LightStage::Nav, Instant::now()))
+                }
+                _ => None,
+            };
             match next_event {
             Event::Mouse(mouse) => {
                 let mut app = app_state.lock().unwrap();
@@ -2570,110 +2704,159 @@ async fn run_event_loop(
                 }
 
                 // Pane maximize/restore buttons (the `m▢`/`m▣` on the List/Info/Result top borders) —
-                // handled before the per-view gates so a click works in any layout. The repo page's
-                // own maximize button is handled in its mouse block (repo_page_window_click).
+                // gated so an open modal/dropdown/finder/picker makes panes behind it inert.
                 if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                    if let Some(&(.., pane)) = app.max_click.iter().find(|&&(row, start, end, _)| {
-                        mouse.row == row && mouse.column >= start && mouse.column < end
-                    }) {
-                        app.toggle_maximized(pane);
-                        continue;
+                    if !app.any_modal_open()
+                        && app.dropdown.is_none()
+                        && app.picker.is_none()
+                        && app.finder.is_none()
+                    {
+                        if let Some(&(.., pane)) =
+                            app.max_click.iter().find(|&&(row, start, end, _)| {
+                                mouse.row == row && mouse.column >= start && mouse.column < end
+                            })
+                        {
+                            app.toggle_maximized(pane);
+                            continue;
+                        }
                     }
                 }
 
                 // Folder picker: footer hints inject keys; [x]/outside cancel; a breadcrumb navigates;
-                // a row click activates it (folder → open, repo → select). Other mouse events swallowed.
+                // a row click activates it (folder → open, repo → select); wheel scrolls rows.
                 if app.picker.is_some() {
-                    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                        if let Some(hint) = app.hint_at(mouse.column, mouse.row) {
-                            synthetic_keys.push_back(hint_key_event(hint));
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            let step = wheel_step(
+                                mouse.modifiers,
+                                1,
+                                app.picker_area.height.saturating_sub(5) as usize,
+                            );
+                            app.picker.as_mut().unwrap().move_by(-(step as isize));
                             continue;
                         }
-                        if region_hit(app.picker_close_click, mouse.column, mouse.row) {
-                            app.sync_picker_bookmarks();
-                            app.picker = None;
+                        MouseEventKind::ScrollDown => {
+                            let step = wheel_step(
+                                mouse.modifiers,
+                                1,
+                                app.picker_area.height.saturating_sub(5) as usize,
+                            );
+                            app.picker.as_mut().unwrap().move_by(step as isize);
                             continue;
                         }
-                        if let Some(target) = app
-                            .picker_crumbs_click
-                            .iter()
-                            .find(|(row, start, end, _)| {
-                                mouse.row == *row && mouse.column >= *start && mouse.column < *end
-                            })
-                            .map(|(.., path)| path.clone())
-                        {
-                            app.picker.as_mut().unwrap().go(target);
-                            continue;
-                        }
-                        if let Some(&(_, view_index)) =
-                            app.picker_rows_click.iter().find(|(row, _)| *row == mouse.row)
-                        {
-                            let picker = app.picker.as_mut().unwrap();
-                            picker.select(view_index);
-                            if let tuilith::find::browse::Outcome::Picked(path) = picker.activate()
-                            {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if let Some(hint) = app.hint_at(mouse.column, mouse.row) {
+                                synthetic_keys.push_back(hint_key_event(hint));
+                                continue;
+                            }
+                            if region_hit(app.picker_close_click, mouse.column, mouse.row) {
                                 app.sync_picker_bookmarks();
                                 app.picker = None;
-                                if let Some(abs) = app.add_root(path) {
-                                    let throttle = app.throttle.clone();
-                                    let max_jobs = app.max_jobs;
-                                    let depth = app.discovery_max_depth;
-                                    let timeout = app.discovery_timeout_secs;
-                                    let icons = app.icon_style;
-                                    let no_wt = app.discovery_no_worktrees;
-                                    drop(app);
-                                    tokio::spawn(run_discovery(
-                                        Arc::clone(&app_state),
-                                        vec![abs],
-                                        depth,
-                                        throttle,
-                                        max_jobs,
-                                        timeout,
-                                        icons,
-                                        no_wt,
-                                        false,
-                                    ));
-                                }
+                                continue;
                             }
-                            continue;
+                            if let Some(target) = app
+                                .picker_crumbs_click
+                                .iter()
+                                .find(|(row, start, end, _)| {
+                                    mouse.row == *row && mouse.column >= *start && mouse.column < *end
+                                })
+                                .map(|(.., path)| path.clone())
+                            {
+                                app.picker.as_mut().unwrap().go(target);
+                                continue;
+                            }
+                            if let Some(&(_, view_index)) =
+                                app.picker_rows_click.iter().find(|(row, _)| *row == mouse.row)
+                            {
+                                let picker = app.picker.as_mut().unwrap();
+                                picker.select(view_index);
+                                if let tuilith::find::browse::Outcome::Picked(path) = picker.activate()
+                                {
+                                    app.sync_picker_bookmarks();
+                                    app.picker = None;
+                                    if let Some(abs) = app.add_root(path) {
+                                        let throttle = app.throttle.clone();
+                                        let max_jobs = app.max_jobs;
+                                        let depth = app.discovery_max_depth;
+                                        let timeout = app.discovery_timeout_secs;
+                                        let icons = app.icon_style;
+                                        let no_wt = app.discovery_no_worktrees;
+                                        drop(app);
+                                        tokio::spawn(run_discovery(
+                                            Arc::clone(&app_state),
+                                            vec![abs],
+                                            depth,
+                                            throttle,
+                                            max_jobs,
+                                            timeout,
+                                            icons,
+                                            no_wt,
+                                            false,
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
+                            if !point_in(app.picker_area, mouse.column, mouse.row) {
+                                app.sync_picker_bookmarks();
+                                app.picker = None;
+                                continue;
+                            }
                         }
-                        if !point_in(app.picker_area, mouse.column, mouse.row) {
-                            app.sync_picker_bookmarks();
-                            app.picker = None;
-                            continue;
-                        }
+                        _ => {}
                     }
                     continue;
                 }
 
-                // Finder overlay: footer hints inject their key; the [x]/outside close it; a row
-                // click selects + jumps. All other mouse events are swallowed while it's open.
+                // Finder overlay: footer hints inject their key; [x]/outside close it; a row
+                // click selects + jumps; wheel scrolls matches. Other mouse events swallowed.
                 if app.finder.is_some() {
-                    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                        if let Some(hint) = app.hint_at(mouse.column, mouse.row) {
-                            synthetic_keys.push_back(hint_key_event(hint));
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            let step = wheel_step(
+                                mouse.modifiers,
+                                1,
+                                app.finder_area.height.saturating_sub(5) as usize,
+                            );
+                            app.finder.as_mut().unwrap().move_by(-(step as isize));
                             continue;
                         }
-                        if region_hit(app.finder_close_click, mouse.column, mouse.row) {
-                            app.finder = None;
+                        MouseEventKind::ScrollDown => {
+                            let step = wheel_step(
+                                mouse.modifiers,
+                                1,
+                                app.finder_area.height.saturating_sub(5) as usize,
+                            );
+                            app.finder.as_mut().unwrap().move_by(step as isize);
                             continue;
                         }
-                        if let Some(&(_, view_index)) =
-                            app.finder_rows_click.iter().find(|(row, _)| *row == mouse.row)
-                        {
-                            let finder = app.finder.as_mut().unwrap();
-                            finder.select(view_index);
-                            let selected = finder.pick().map(|item| item.key());
-                            if let Some(key) = selected {
-                                app.finder = None;
-                                app.finder_jump(&key);
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if let Some(hint) = app.hint_at(mouse.column, mouse.row) {
+                                synthetic_keys.push_back(hint_key_event(hint));
+                                continue;
                             }
-                            continue;
+                            if region_hit(app.finder_close_click, mouse.column, mouse.row) {
+                                app.finder = None;
+                                continue;
+                            }
+                            if let Some(&(_, view_index)) =
+                                app.finder_rows_click.iter().find(|(row, _)| *row == mouse.row)
+                            {
+                                let finder = app.finder.as_mut().unwrap();
+                                finder.select(view_index);
+                                let selected = finder.pick().map(|item| item.key());
+                                if let Some(key) = selected {
+                                    app.finder = None;
+                                    app.finder_jump(&key);
+                                }
+                                continue;
+                            }
+                            if !point_in(app.finder_area, mouse.column, mouse.row) {
+                                app.finder = None;
+                                continue;
+                            }
                         }
-                        if !point_in(app.finder_area, mouse.column, mouse.row) {
-                            app.finder = None;
-                            continue;
-                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -3991,6 +4174,38 @@ async fn run_event_loop(
                                 InfoAction::CopyText(text) => {
                                     app.show_copy_toast(&text);
                                     copy_to_clipboard(&text);
+                                }
+                                InfoAction::CopyPreviewLog(repo_idx) => {
+                                    if let Some(repo) = app.repos.get(repo_idx) {
+                                        let state = repo.lock().unwrap();
+                                        let text = if app.right_view == RightView::Diff
+                                            && app.pane_diff_view != ResultDiffView::Log
+                                        {
+                                            state
+                                                .diff
+                                                .as_ref()
+                                                .map(|lines| lines.join("\n"))
+                                                .unwrap_or_default()
+                                        } else {
+                                            state
+                                                .log
+                                                .lines()
+                                                .iter()
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        };
+                                        let copy_text = if text.trim().is_empty() {
+                                            state.path.display().to_string()
+                                        } else {
+                                            text
+                                        };
+                                        drop(state);
+                                        if !copy_text.is_empty() {
+                                            app.show_copy_toast(&copy_text);
+                                            copy_to_clipboard(&copy_text);
+                                        }
+                                    }
                                 }
                                 InfoAction::RunSwitch(base) => {
                                     // The info panel is always about the selected repo — switch it
@@ -6555,5 +6770,42 @@ mod tests {
         assert_eq!(wheel_step(KeyModifiers::ALT, 1, 30), 30);
         // Page never collapses to zero.
         assert_eq!(wheel_step(KeyModifiers::CONTROL, 3, 0), 1);
+    }
+
+    #[test]
+    fn hint_key_ctrl_preserves_control_modifier() {
+        let ev = super::hint_key_event(crate::app::HintKey::Ctrl('s'));
+        assert_eq!(ev.code, crossterm::event::KeyCode::Char('s'));
+        assert_eq!(ev.modifiers, KeyModifiers::CONTROL);
+        let plain = super::hint_key_event(crate::app::HintKey::Char('s'));
+        assert_eq!(plain.modifiers, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn burst_drainable_allows_keys_and_wheel_but_holds_clicks_for_render() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let wheel = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let moved = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(super::is_burst_drainable(&key));
+        assert!(super::is_burst_drainable(&wheel));
+        assert!(super::is_burst_drainable(&moved));
+        assert!(!super::is_burst_drainable(&click));
     }
 }

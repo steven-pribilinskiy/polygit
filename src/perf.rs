@@ -14,7 +14,124 @@
 //! is structurally behind (one event per frame), not that any single step is slow.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Always-on, zero-allocation stage categories timed with monotonic `Instant` deltas into
+/// fixed-size atomics — active even when the opt-in deep profiler (`Perf.enabled`) is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum LightStage {
+    Keyboard = 0,
+    Mouse = 1,
+    Hover = 2,
+    Nav = 3,
+    Render = 4,
+    Tick = 5,
+}
+
+impl LightStage {
+    pub const ALL: [LightStage; 6] = [
+        LightStage::Keyboard,
+        LightStage::Mouse,
+        LightStage::Hover,
+        LightStage::Nav,
+        LightStage::Render,
+        LightStage::Tick,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            LightStage::Keyboard => "keyboard",
+            LightStage::Mouse => "mouse",
+            LightStage::Hover => "hover",
+            LightStage::Nav => "nav",
+            LightStage::Render => "render",
+            LightStage::Tick => "tick",
+        }
+    }
+}
+
+/// Snapshot of one always-on lightweight stage counter (microseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageSnapshot {
+    pub count: u64,
+    pub total_us: u64,
+    pub last_us: u64,
+    pub max_us: u64,
+}
+
+impl StageSnapshot {
+    pub fn avg_us(self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.total_us as f64 / self.count as f64
+        }
+    }
+}
+
+/// Fixed-size atomic stage accumulator (32 bytes inline, zero heap allocations).
+#[derive(Debug, Default)]
+pub struct AtomicStage {
+    count: AtomicU64,
+    total_us: AtomicU64,
+    last_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl Clone for AtomicStage {
+    fn clone(&self) -> Self {
+        let snap = self.snapshot();
+        Self {
+            count: AtomicU64::new(snap.count),
+            total_us: AtomicU64::new(snap.total_us),
+            last_us: AtomicU64::new(snap.last_us),
+            max_us: AtomicU64::new(snap.max_us),
+        }
+    }
+}
+
+impl AtomicStage {
+    #[inline]
+    pub fn record(&self, duration: Duration) {
+        let us = duration.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_us.fetch_add(us, Ordering::Relaxed);
+        self.last_us.store(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> StageSnapshot {
+        StageSnapshot {
+            count: self.count.load(Ordering::Relaxed),
+            total_us: self.total_us.load(Ordering::Relaxed),
+            last_us: self.last_us.load(Ordering::Relaxed),
+            max_us: self.max_us.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Always-on zero-alloc monotonic stage telemetry across the 6 UI stages.
+#[derive(Debug, Default, Clone)]
+pub struct LightTelemetry {
+    stages: [AtomicStage; 6],
+}
+
+impl LightTelemetry {
+    #[inline]
+    pub fn record(&self, stage: LightStage, duration: Duration) {
+        self.stages[stage as usize].record(duration);
+    }
+
+    pub fn stage(&self, stage: LightStage) -> StageSnapshot {
+        self.stages[stage as usize].snapshot()
+    }
+
+    pub fn snapshot(&self) -> [(LightStage, StageSnapshot); 6] {
+        LightStage::ALL.map(|stage| (stage, self.stage(stage)))
+    }
+}
 
 /// How many samples each channel keeps. At ~60 fps this is roughly the last 4 seconds.
 const WINDOW: usize = 256;
@@ -76,6 +193,17 @@ impl Channel {
     pub fn window_max(&self) -> f64 {
         self.samples.iter().copied().fold(0.0_f64, f64::max)
     }
+
+    /// Heap bytes currently held by this channel's rolling buffer (0 while never sampled).
+    pub fn memory_bytes(&self) -> usize {
+        self.samples.capacity() * std::mem::size_of::<f64>()
+    }
+
+    pub fn clear_release(&mut self) {
+        self.samples = VecDeque::new();
+        self.count = 0;
+        self.peak = 0.0;
+    }
 }
 
 /// A counter whose per-second rate is derived from a moving wall-clock window.
@@ -110,6 +238,17 @@ impl Rate {
     pub fn per_sec(&mut self, now: Instant) -> usize {
         self.trim(now);
         self.events.len()
+    }
+
+    /// Heap bytes currently held by this rate window (0 while never sampled).
+    pub fn memory_bytes(&self) -> usize {
+        self.events.capacity() * std::mem::size_of::<Instant>()
+    }
+
+    pub fn clear_release(&mut self) {
+        self.events = VecDeque::new();
+        self.total = 0;
+        self.peak_per_sec = 0;
     }
 }
 
@@ -172,6 +311,10 @@ pub fn channel_help(label: &str) -> Option<(&'static str, &'static str)> {
         "overlay" => (
             "This panel",
             "What drawing this panel costs. Subtracted from the flush, so the panel never bills its              own weight to your terminal — though the extra cells it puts in the diff are real work              for the emulator and cannot be subtracted. Close it and use --perf for the cleanest read.",
+        ),
+        "self" => (
+            "Profiler self-overhead",
+            "Time spent inside the deep profiler's own recording and overlay drawing (self_us), its              percentage of total loop time, and heap memory held by deep-profiler ring buffers. Zero              heap when the deep profiler is off.",
         ),
         "backlog" => (
             "Superseded motion",
@@ -450,6 +593,16 @@ impl Series {
             .take(seconds)
             .any(|bucket| bucket.is_some_and(|bucket| bucket.perturbed))
     }
+
+    /// Heap bytes currently held by the per-second history ring (0 while unused).
+    pub fn memory_bytes(&self) -> usize {
+        self.buckets.capacity() * std::mem::size_of::<Option<Bucket>>()
+    }
+
+    pub fn clear_release(&mut self) {
+        self.buckets = VecDeque::new();
+        self.head = 0;
+    }
 }
 
 /// Which corner the panel is measured from, in a form this app can persist.
@@ -596,7 +749,13 @@ impl GraphPrefs {
 /// only read when the overlay (or the perf report) is on.
 #[derive(Debug, Default, Clone)]
 pub struct Perf {
-    /// Whether to collect. Toggled by the `Ctrl+T` overlay / `--perf`.
+    /// Always-on zero-alloc atomic stage telemetry (keyboard, mouse, hover, nav, render, tick).
+    /// Shared via `Arc` so the event loop can time input/tick stages lock-free without touching
+    /// `AppState`'s mutex; recording allocates 0 bytes on the heap.
+    pub light: std::sync::Arc<LightTelemetry>,
+
+    /// Whether to collect deep rolling channels + time series. Default `false` (zero extra heap
+    /// when off); live-toggleable via `Ctrl+T` / `--perf`.
     pub enabled: bool,
     /// Whether to draw the overlay. Collection can run without it (for the on-quit report).
     pub overlay: bool,
@@ -614,6 +773,9 @@ pub struct Perf {
     /// drawn INSIDE `terminal.draw` — without this it is charged to the emulator, and the panel
     /// inflates the very channel `verdict` reads to blame the emulator.
     pub overlay_cost: Channel,
+    /// Deep profiler self-overhead (microseconds spent recording deep channels + rendering the
+    /// overlay). Lets the user verify instrumentation isn't distorting the loop.
+    pub self_cost: Channel,
     /// `build` + `flush`, i.e. the whole `terminal.draw` call.
     pub frame: Channel,
     /// Wall time for one full pass of the event loop, draw included.
@@ -676,13 +838,79 @@ impl Perf {
         self.enabled = true;
     }
 
-    /// Toggle the on-screen overlay; turning it on also turns collection on, since an overlay over
-    /// stale numbers is worse than none.
+    /// Toggle the on-screen overlay; turning it on also turns deep collection on, since an overlay
+    /// over stale numbers is worse than none.
     pub fn toggle_overlay(&mut self) {
         self.overlay = !self.overlay;
         if self.overlay {
             self.enabled = true;
         }
+    }
+
+    /// Turn deep collection off and release every deep-profiler ring buffer back to 0 heap bytes.
+    pub fn reset_deep(&mut self) {
+        self.enabled = false;
+        self.overlay = false;
+        self.build.clear_release();
+        self.palette.clear_release();
+        self.hover.clear_release();
+        self.flush.clear_release();
+        self.overlay_cost.clear_release();
+        self.self_cost.clear_release();
+        self.frame.clear_release();
+        self.iter.clear_release();
+        self.upkeep.clear_release();
+        self.lock_wait.clear_release();
+        self.event.clear_release();
+        self.lag.clear_release();
+        self.backlog.clear_release();
+        self.coalesced.clear_release();
+        self.motion_rate.clear_release();
+        self.frame_rate.clear_release();
+        self.event_rate.clear_release();
+        self.series.clear_release();
+        self.pending_motion = None;
+        self.pending_coalesced = 0;
+    }
+
+    /// Record time spent inside the deep profiler itself (recording + overlay rendering).
+    pub fn record_self_overhead(&mut self, duration: Duration) {
+        if !self.enabled {
+            return;
+        }
+        self.self_cost.record(duration);
+    }
+
+    /// Percentage of loop-iteration time consumed by the deep profiler (`self_cost / iter * 100`).
+    pub fn self_overhead_pct(&self) -> f64 {
+        let iter_p50 = self.iter.p50();
+        if self.self_cost.is_empty() || iter_p50 <= 0.0 {
+            return 0.0;
+        }
+        (self.self_cost.p50() / iter_p50 * 100.0).min(100.0)
+    }
+
+    /// Exact heap bytes currently allocated by deep-profiler buffers (`0` when deep profiling has
+    /// never been enabled or after [`reset_deep`](Self::reset_deep)).
+    pub fn memory_bytes(&self) -> usize {
+        self.build.memory_bytes()
+            + self.palette.memory_bytes()
+            + self.hover.memory_bytes()
+            + self.flush.memory_bytes()
+            + self.overlay_cost.memory_bytes()
+            + self.self_cost.memory_bytes()
+            + self.frame.memory_bytes()
+            + self.iter.memory_bytes()
+            + self.upkeep.memory_bytes()
+            + self.lock_wait.memory_bytes()
+            + self.event.memory_bytes()
+            + self.lag.memory_bytes()
+            + self.backlog.memory_bytes()
+            + self.coalesced.memory_bytes()
+            + self.motion_rate.memory_bytes()
+            + self.frame_rate.memory_bytes()
+            + self.event_rate.memory_bytes()
+            + self.series.memory_bytes()
     }
 
     /// Record that a mouse-motion report was read. The FIRST one after a frame anchors the lag
@@ -792,6 +1020,7 @@ impl Perf {
             "upkeep" => &self.upkeep,
             "lock" => &self.lock_wait,
             "overlay" => &self.overlay_cost,
+            "self" => &self.self_cost,
             "backlog" => &self.backlog,
             "dropped" => &self.coalesced,
             _ => return None,
@@ -816,7 +1045,7 @@ impl Perf {
         ));
         // Indentation is containment: `build` includes `palette` and `hover`, and `frame` includes
         // `build` and `flush`. `overlay` is the panel's own cost, already subtracted from `flush`.
-        let rows: [(&str, &Channel); 10] = [
+        let rows: [(&str, &Channel); 11] = [
             ("hover lag", &self.lag),
             ("frame", &self.frame),
             ("  build", &self.build),
@@ -824,6 +1053,7 @@ impl Perf {
             ("    hover", &self.hover),
             ("  flush", &self.flush),
             ("overlay", &self.overlay_cost),
+            ("self", &self.self_cost),
             ("upkeep", &self.upkeep),
             ("lock wait", &self.lock_wait),
             ("event", &self.event),
@@ -870,6 +1100,27 @@ impl Perf {
             "totals              : {} motion   {} events   {} frames\n",
             self.motion_rate.total, self.event_rate.total, self.frame_rate.total,
         ));
+        out.push_str(&format!(
+            "profiler overhead   : self_us p50 {:.1}us p95 {:.1}us ({:.2}% of loop) · memory {} bytes\n",
+            self.self_cost.p50(),
+            self.self_cost.p95(),
+            self.self_overhead_pct(),
+            self.memory_bytes(),
+        ));
+        out.push_str("\nalways-on stages (zero-alloc atomics):\n");
+        for (stage, snap) in self.light.snapshot() {
+            if snap.count == 0 {
+                continue;
+            }
+            out.push_str(&format!(
+                "  {:<10} count={:<7} avg={:>6.1}us  last={:>5}us  max={:>6}us\n",
+                stage.label(),
+                snap.count,
+                snap.avg_us(),
+                snap.last_us,
+                snap.max_us,
+            ));
+        }
         out.push_str(&format!("\nverdict: {}\n", self.verdict()));
         out
     }
@@ -955,44 +1206,6 @@ pub fn plan_panel(
         plan.height += wanted;
     }
     Some(plan)
-}
-
-/// Measure how long this terminal takes to answer a Device Status Report — the floor on its
-/// responsiveness, independent of anything polygit does.
-///
-/// Sends `CSI 6n` (report cursor position) and reads until the `R` terminator. Returns `None` if
-/// the terminal never answers within `timeout`, which is itself a finding: a terminal that ignores
-/// DSR is one whose latency cannot be separated from ours this way.
-///
-/// Must run while the terminal is in raw mode and BEFORE any other reader is consuming stdin,
-/// otherwise the reply is stolen by the event reader.
-pub fn probe_terminal_rtt(timeout: Duration) -> Option<Duration> {
-    use std::io::{Read, Write};
-
-    let mut stdout = std::io::stdout();
-    let started = Instant::now();
-    stdout.write_all(b"\x1b[6n").ok()?;
-    stdout.flush().ok()?;
-
-    let mut stdin = std::io::stdin();
-    let mut buf = [0_u8; 1];
-    let mut seen = Vec::new();
-    while started.elapsed() < timeout {
-        if !crossterm::event::poll(Duration::from_millis(10)).unwrap_or(false) {
-            continue;
-        }
-        match stdin.read(&mut buf) {
-            Ok(1) => {
-                seen.push(buf[0]);
-                if buf[0] == b'R' {
-                    return Some(started.elapsed());
-                }
-            }
-            Ok(_) => return None,
-            Err(_) => return None,
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1286,5 +1499,57 @@ mod tests {
         assert_eq!(rate.per_sec(base + Duration::from_secs(2)), 0);
         assert_eq!(rate.total, 2);
         assert_eq!(rate.peak_per_sec, 2);
+    }
+
+    /// When the deep profiler is off (default), deep buffers allocate 0 bytes on the heap while
+    /// the always-on zero-alloc atomic stages still record every stage accurately.
+    #[test]
+    fn disabled_deep_profiler_uses_zero_heap_while_light_stages_record() {
+        let mut perf = Perf::default();
+        assert!(!perf.enabled, "deep profiler defaults to off");
+        assert_eq!(perf.memory_bytes(), 0, "zero deep-profiler heap when off");
+
+        for stage in LightStage::ALL {
+            perf.light.record(stage, Duration::from_micros(250));
+            perf.light.record(stage, Duration::from_micros(750));
+        }
+        // Recording into deep methods while disabled stays a zero-alloc no-op.
+        perf.record_self_overhead(Duration::from_micros(100));
+        assert_eq!(perf.memory_bytes(), 0, "still zero deep heap after light recording");
+
+        for stage in LightStage::ALL {
+            let snap = perf.light.stage(stage);
+            assert_eq!(snap.count, 2);
+            assert_eq!(snap.total_us, 1000);
+            assert_eq!(snap.last_us, 750);
+            assert_eq!(snap.max_us, 750);
+            assert_eq!(snap.avg_us(), 500.0);
+        }
+    }
+
+    /// Enabling the deep profiler tracks self_us, % of loop, and heap bytes, reports them, and
+    /// `reset_deep()` releases all ring buffers back to 0 bytes.
+    #[test]
+    fn deep_profiler_tracks_self_overhead_memory_and_releases_on_reset() {
+        let mut perf = Perf::default();
+        perf.enable();
+        let now = Instant::now();
+        perf.iter.record(Duration::from_micros(1000));
+        perf.record_self_overhead(Duration::from_micros(50));
+        perf.observe_frame(now, Duration::from_micros(800), Duration::from_micros(200));
+        perf.light.record(LightStage::Render, Duration::from_micros(300));
+
+        assert!(perf.memory_bytes() > 0, "active deep profiler accounts for its heap buffers");
+        assert!((perf.self_overhead_pct() - 5.0).abs() < 0.01, "50us / 1000us = 5%");
+        let report = perf.report();
+        assert!(report.contains("self_us"), "report names self_us:\n{report}");
+        assert!(report.contains("% of loop"), "report names % of loop:\n{report}");
+        assert!(report.contains("memory"), "report names memory bytes:\n{report}");
+        assert!(report.contains("always-on stages"), "report includes light stages:\n{report}");
+        assert!(report.contains("render"), "report lists sampled light stage:\n{report}");
+
+        perf.reset_deep();
+        assert!(!perf.enabled);
+        assert_eq!(perf.memory_bytes(), 0, "reset releases deep heap buffers back to zero");
     }
 }

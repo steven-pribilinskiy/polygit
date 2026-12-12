@@ -3,6 +3,36 @@
 Release notes shown in-app (the `vX.Y.Z` status-bar tag opens this; a What's New modal
 pops after reloading into a newer build). Format: `## vX.Y.Z — YYYY-MM-DD` then notes.
 
+## v3.26.0 — 2026-12-12
+Instantaneous TUI loop, live terminal theme following, and faster builds
+- **Single-pass frame cache & viewport-only list rendering:** Each frame now snapshots repo counts,
+  visibility, sorting, worktree counts, and column availability in a single lock pass (`FrameCache`)
+  and builds `ListItem`s only for rows inside the visible viewport — eliminating ~25 redundant sorts
+  and off-screen row formatting per frame (~0.70 ms build p50 at 200 repos).
+- **Zero main-thread I/O:** State and cache persistence (`state-v3.json`, `status-cache.json`,
+  `pr-cache.json`) now coalesce on a single background writer thread with atomic temp-file renames
+  and synchronous flush on exit/reload; clipboard copy and browser open run off the UI thread; file
+  explorer previews cap reads at 512 KiB before reading instead of loading whole files into RAM.
+- **Priority input draining & drag coalescing:** Consecutive `Moved` and `Drag` reports coalesce,
+  and burst keyboard/wheel inputs drain ahead of intermediate renders while holding mouse clicks for
+  freshly-captured geometry.
+- **Auto theme follows the terminal live:** Terminal input now routes through `tuilith::input::EventStream`
+  with a `tuilith::follow::Follower` (mode-2031 push reports, OSC 11 on focus / 5s cadence, OS fallback
+  only when the terminal answers neither); the Settings Theme tooltip names the deciding signal and
+  exit/panic hooks always send `follow::DISABLE`.
+- **Always-on zero-alloc stage timing + deep profiler self-overhead:** Fixed-size atomic stage
+  counters (`keyboard`, `mouse`, `hover`, `nav`, `render`, `tick`) run always-on with zero heap;
+  the opt-in deep profiler (`Ctrl+T` / `--perf`, default off, 0 heap when off) now reports `self_us`,
+  `%` of loop, and buffer `memory` bytes, with a menu action to disable and free buffers live.
+- **UX polish:** Isolated hover inside Find repo (`Ctrl+P`) and Add folder (`A`) so background panes
+  never light up through them, added hover highlight to update-notice buttons, fixed `^s` footer
+  chips in finder/picker to send `Ctrl+S` instead of typing `'s'`, gated pane maximize clicks behind
+  open modals, and added mouse-wheel scrolling in finder/picker.
+- **Faster Rust builds & tests:** Dropped duplicate C `onig_sys`/`onig` via `two-face`'s
+  `syntect-fancy` feature, added `[profile.dev]` `debug = "line-tables-only"` with optimized
+  dependencies/build-overrides (dev binary 210 MB → 47 MB), added manifest-keyed `Swatinem/rust-cache`
+  to release CI, and made explorer/render tests hermetic and sub-second.
+
 ## v3.25.0 — 2026-11-07
 The finder and the folder picker come from tuilith
 - The repo finder (`P`) and the folder picker (`A`) are now tuilith's `find` component, the copy every

@@ -7,7 +7,7 @@ resolver = "2"
 
 [package]
 name = "polygit"
-version = "3.25.0"
+version = "3.26.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -17,7 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
-two-face = "0.4"
+# Disable default `syntect-onig` so we don't compile C `onig_sys` / dual regex engines; matches syntect's `default-fancy`.
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 ignore = "0.4"
 tokio = { version = "1", features = ["full"] }
 ratatui = "0.30"
@@ -35,16 +36,28 @@ serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 dirs = "6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-terminal-colorsaurus = "1.0.3"
 tui-pick = { path = "tui-pick" }
-# The scrollbar geometry lives here rather than in this repo, because the bug it prevents — a bar drawn
-# over the last column of the text — is one every ratatui surface can have, and it was fixed here per
-# call site four times before that stopped being a strategy. A git dependency rather than crates.io: the
-# crate is unpublished, and the lockfile pins the revision either way.
-tuilith = { git = "https://github.com/aylith-labs/tuilith", default-features = false, features = ["find"] }
+# The scrollbar geometry, finder/picker, and live terminal light/dark follower live here rather
+# than in this repo. `follow` (with `input` + `background`) keeps Theme::Auto in sync with the
+# terminal (mode 2031 push / OSC 11 pull); `os-appearance` keeps the desktop fallback.
+tuilith = { git = "https://github.com/aylith-labs/tuilith", default-features = false, features = ["find", "follow", "input", "os-appearance"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# Keep workspace crates quick to link and backtraces legible (`file:line`) while compiling
+# dependencies and proc-macros/build scripts optimized without debug info. Halves dev binary size
+# and cuts test runtime significantly.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.build-override]
+opt-level = 3
+debug = false
 
 [profile.release]
 lto = true

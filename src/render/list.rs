@@ -91,13 +91,16 @@ pub(crate) fn render_list(frame: &mut Frame, app: &mut AppState, area: Rect, tic
     render_filter_bar(frame, app, Rect { height: filter_bar_height, ..inner });
 
     // Compute column widths (the displayed name is the repo's path relative to the scan root).
-    let max_name_len = app
-        .repos
-        .iter()
-        .map(|repo| repo.lock().unwrap().rel_path.len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
+    let max_name_len = match app.frame_cache.as_ref() {
+        Some(cache) => cache.max_name_len,
+        None => app
+            .repos
+            .iter()
+            .map(|repo| repo.lock().unwrap().rel_path.len())
+            .max()
+            .unwrap_or(10)
+            .max(10),
+    };
 
     // icon + space + name + space + branch
     // Name column: max_name_len
@@ -148,7 +151,7 @@ pub(crate) fn render_list(frame: &mut Frame, app: &mut AppState, area: Rect, tic
     // darkens it on a painted background), so `faint` is the floor — recessed but rendered
     // consistently dim across terminals.
     let count_dim = app.palette().faint;
-    let repo_item = |repo_idx: usize, depth: u16, hovered: bool| -> ListItem<'static> {
+    let repo_item = |app: &AppState, repo_idx: usize, depth: u16, hovered: bool| -> ListItem<'static> {
             let state = app.repos[repo_idx].lock().unwrap();
             let icons = app.icons();
             // Post-change attention indicator on the cells whose value changed: pulse REVERSED
@@ -306,9 +309,10 @@ pub(crate) fn render_list(frame: &mut Frame, app: &mut AppState, area: Rect, tic
             };
             if columns.worktrees {
                 // Worktree membership is known only after the discovery pass completes.
-                let count = app
-                    .worktrees_done
-                    .then(|| app.worktrees.iter().filter(|entry| entry.repo == state.name).count() as u32);
+                let count = app.worktrees_done.then(|| match app.frame_cache.as_ref() {
+                    Some(cache) => cache.worktree_counts.get(&state.name).copied().unwrap_or(0),
+                    None => app.worktrees.iter().filter(|entry| entry.repo == state.name).count() as u32,
+                });
                 spans.push(count_span(icons.worktrees, count, Color::Cyan, flash.worktrees));
             }
             if columns.branches {
@@ -351,11 +355,10 @@ pub(crate) fn render_list(frame: &mut Frame, app: &mut AppState, area: Rect, tic
                 spans.push(Span::styled(pad_display(&text, pr_w), style));
             }
             if columns.favorite {
-                // Favorites are keyed by ABSOLUTE path (see `favorite_key`), not rel_path — keying
-                // the star off `rel_path` here never matched a toggle, so the column looked dead.
-                // We hold this repo's lock, so derive the key from its `path` without re-locking.
+                // Favorites are keyed by ABSOLUTE path (see `favorite_key`), precomputed on `RepoState`
+                // so per-row renders never allocate a path string.
                 // A favorited repo always shows ★; an un-favorited one shows ☆ only while hovered.
-                let favorited = app.favorites.contains(&crate::app::favorite_key(&state.path));
+                let favorited = app.favorites.contains(&state.favorite_key);
                 let (glyph, style) = if favorited {
                     (icons.fav_on, Style::default().fg(Color::Yellow))
                 } else if hovered {
@@ -391,37 +394,14 @@ pub(crate) fn render_list(frame: &mut Frame, app: &mut AppState, area: Rect, tic
         None
     };
 
-    let mut items: Vec<ListItem> = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| match *row {
-            ListRow::Repo { repo_idx, depth } => repo_item(repo_idx, depth, hovered_row == Some(index)),
-            ListRow::GroupHeader { group_idx, parent, collapsible, depth } => {
-                group_header_item(app, group_idx, parent, collapsible, depth, inner_width, tick)
-            }
-            ListRow::FolderHeader { node_idx, depth } => {
-                folder_header_item(app, node_idx, depth, inner_width, tick)
-            }
-            ListRow::FavoritesHeader => favorites_header_item(app, inner_width, tick),
-            ListRow::Spacer => ListItem::new(Line::from("")),
-        })
-        .collect();
-
     // The "Last pull" summary + (when something failed) Errors are rendered as a PINNED footer at
     // the bottom of the list pane — built here as plain lines, not appended to the scrollable items,
     // so they stay visible while the repo list scrolls. `footer_lines` = [divider, summary] (+ a
     // [divider, errors] pair when there are failures). Selection of those rows is handled separately.
     let footer_lines: Vec<Line> = build_result_footer(app, inner_width);
     let footer_h = footer_lines.len() as u16;
-
-    // Trailing (non-selectable) empty-state hint once the scan finishes with nothing to show.
-    if app.discovery_done && app.repos.is_empty() {
-        items.push(ListItem::new(Line::from("")));
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  no git repositories found — q to quit",
-            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
-        ))));
-    }
+    let empty_hint = app.discovery_done && app.repos.is_empty();
+    let total_items = rows.len() + if empty_hint { 2 } else { 0 };
 
     let mut list_state = ListState::default();
     // The repo rows scroll; the Result/Errors footer is pinned below. The selection is a repo row
@@ -488,11 +468,11 @@ pub(crate) fn render_list(frame: &mut Frame, app: &mut AppState, area: Rect, tic
         }
     }
 
-    let total_items = items.len();
     // Drive the scroll from the manual `list_scroll`, which the plain wheel moves independently of
     // the selection. ratatui's List treats `select(None)` as `select(0)` and would snap the offset
     // back to the top, so it can't give a selection-independent scroll via `ListState::offset` —
-    // instead we drop the scrolled-past items and render from the top of the remainder.
+    // instead we build ONLY the rows inside `[scroll, scroll + viewport)`, keeping per-frame work
+    // O(viewport) regardless of how many hundreds of repos are loaded.
     let viewport = rows_area.height as usize;
     let scroll = app.list_scroll.min(total_items.saturating_sub(viewport));
     app.list_scroll = scroll;
@@ -503,7 +483,36 @@ pub(crate) fn render_list(frame: &mut Frame, app: &mut AppState, area: Rect, tic
         }
         _ => list_state.select(None),
     }
-    let visible_items: Vec<ListItem> = items.into_iter().skip(scroll).collect();
+    let end_row = (scroll + viewport).min(rows.len());
+    let mut visible_items: Vec<ListItem> = Vec::with_capacity(viewport);
+    for (index, row) in rows.iter().enumerate().take(end_row).skip(scroll) {
+        visible_items.push(match *row {
+            ListRow::Repo { repo_idx, depth } => repo_item(app, repo_idx, depth, hovered_row == Some(index)),
+            ListRow::GroupHeader { group_idx, parent, collapsible, depth } => {
+                group_header_item(app, group_idx, parent, collapsible, depth, inner_width, tick)
+            }
+            ListRow::FolderHeader { node_idx, depth } => {
+                folder_header_item(app, node_idx, depth, inner_width, tick)
+            }
+            ListRow::FavoritesHeader => favorites_header_item(app, inner_width, tick),
+            ListRow::Spacer => ListItem::new(Line::from("")),
+        });
+    }
+    if empty_hint {
+        let hint_items = [
+            ListItem::new(Line::from("")),
+            ListItem::new(Line::from(Span::styled(
+                "  no git repositories found — q to quit",
+                Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+            ))),
+        ];
+        for (offset, item) in hint_items.into_iter().enumerate() {
+            let item_idx = rows.len() + offset;
+            if item_idx >= scroll && item_idx < scroll + viewport {
+                visible_items.push(item);
+            }
+        }
+    }
     let list = List::new(visible_items)
         .highlight_style(selection_highlight_style(app))
         .highlight_symbol("");

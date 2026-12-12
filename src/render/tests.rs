@@ -57,9 +57,8 @@
                     icon_cols(glyph) <= 2,
                     "{glyph} needs more than the favourites column reserves"
                 );
-                assert_eq!(
+                assert!(
                     pad_display(glyph, 2).chars().count() >= 2,
-                    true,
                     "{glyph} must be padded to the column width"
                 );
             }
@@ -690,6 +689,16 @@
         // The accordion's fold state is persisted too — an unfolded release changes the row count.
         app.changelog_collapsed.clear();
         app.changelog_maximized = false;
+        // Pane layout prefs are persisted too — pin them so scrollbar/pane tests are hermetic
+        // regardless of how the user last left their TUI.
+        app.info_pinned = true;
+        app.show_result_panel = true;
+        app.preview_split_ratio = 0.4;
+        app.info_layout = crate::app::InfoLayout::Sections;
+        app.show_borders = true;
+        app.grouping_enabled = false;
+        app.tree_enabled = false;
+        app.favorites_first = false;
         {
             let mut state = app.repos[0].lock().unwrap();
             state.pull_result = Some(crate::app::PullResult {
@@ -1504,4 +1513,143 @@ fn perf_panel_registers_a_popover_for_every_metric_row() {
             region.row
         );
     }
+}
+
+/// The single-pass per-frame `FrameCache` must agree with live queries on every metric and clear
+/// itself when `render()` returns so post-render mutations never observe stale rows or counts.
+#[test]
+fn frame_cache_matches_live_queries_and_clears_after_render() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let repos: Vec<_> = (0..120)
+        .map(|i| {
+            let mut r = RepoState::new(
+                format!("repo-{i:03}"),
+                std::path::PathBuf::from(format!("/tmp/work/repo-{i:03}")),
+            );
+            r.status = match i % 4 {
+                0 => crate::app::RepoStatus::Updated,
+                1 => crate::app::RepoStatus::Failed,
+                2 => crate::app::RepoStatus::UpToDate,
+                _ => crate::app::RepoStatus::Queued,
+            };
+            std::sync::Arc::new(std::sync::Mutex::new(r))
+        })
+        .collect();
+    let mut app = AppState::new(repos, Some(8), true);
+    app.close_all_modals();
+    app.grouping_enabled = false;
+    app.tree_enabled = false;
+    app.favorites_first = false;
+    app.selected = 5;
+
+    let live_counts = app.counts();
+    let live_rows = app.visible_rows();
+    let live_cols = app.effective_columns();
+    let live_retry = app.any_retryable();
+    let live_refetch = app.any_refetchable();
+    let live_sel = app.selected_repo_index();
+
+    app.begin_frame_cache();
+    assert_eq!(app.counts(), live_counts);
+    assert_eq!(app.visible_rows(), live_rows);
+    assert_eq!(app.effective_columns(), live_cols);
+    assert_eq!(app.any_retryable(), live_retry);
+    assert_eq!(app.any_refetchable(), live_refetch);
+    assert_eq!(app.selected_repo_index(), live_sel);
+    app.end_frame_cache();
+    assert!(app.frame_cache.is_none());
+
+    // Rendering 200 scrolled repos exercises viewport-only ListItem construction AND clears cache.
+    app.list_scroll = 60;
+    app.selected = 65;
+    let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    term.draw(|frame| crate::render::render(frame, &mut app, 0)).unwrap();
+    assert!(app.frame_cache.is_none(), "render must always clear frame_cache on exit");
+    let buf = term.backend().buffer();
+    let screen: String = (0..30)
+        .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("repo-065"), "scrolled-to repo must render:\n{screen}");
+    assert!(!screen.contains("repo-000"), "off-screen top repo must stay scrolled off:\n{screen}");
+}
+
+/// Both finder and picker must isolate hover from panes behind them (AR#3057), highlight their own
+/// close/row controls, AND emit `HintKey::Ctrl('s')` for their `^s` footer chips (never bare `'s'`).
+#[test]
+fn finder_picker_and_update_notice_hover_and_ctrl_s_chips_work() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = app_with_pull();
+    app.hover_effects = true;
+    app.open_finder();
+
+    // First draw with no hover to capture geometry and baseline background cells.
+    app.hover = None;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|frame| crate::render::render(frame, &mut app, 0)).unwrap();
+    let base_buf = term.backend().buffer().clone();
+
+    // `^s` footer chip must carry Ctrl('s'), not bare Char('s').
+    assert!(
+        app.hint_click.iter().any(|h| h.key == crate::app::HintKey::Ctrl('s')),
+        "finder ^s chip must emit HintKey::Ctrl('s'): {:?}",
+        app.hint_click
+    );
+    assert!(
+        !app.hint_click.iter().any(|h| h.key == crate::app::HintKey::Char('s')),
+        "finder must not emit bare Char('s') which types into search"
+    );
+
+    // Hovering a cell OUTSIDE the finder modal over a background list row must NOT tint it.
+    let bg_row = app.list_rows_area.y;
+    let bg_col = app.list_rows_area.x + 1;
+    assert!(!crate::app::point_in(app.finder_area, bg_col, bg_row));
+    app.hover = Some((bg_col, bg_row));
+    term.draw(|frame| crate::render::render(frame, &mut app, 0)).unwrap();
+    assert_eq!(
+        term.backend().buffer()[(bg_col, bg_row)].bg,
+        base_buf[(bg_col, bg_row)].bg,
+        "hovering behind open finder must NOT bleed onto background list rows"
+    );
+
+    // Hovering the finder's own `[x]` close button MUST highlight it.
+    let (cr, cs, _ce) = app.finder_close_click.expect("finder close button registered");
+    app.hover = Some((cs, cr));
+    term.draw(|frame| crate::render::render(frame, &mut app, 0)).unwrap();
+    let close_after = &term.backend().buffer()[(cs, cr)];
+    let close_before = &base_buf[(cs, cr)];
+    assert!(
+        close_after.bg != close_before.bg || close_after.modifier != close_before.modifier,
+        "finder close button must react to hover"
+    );
+
+    // Same for the folder picker: `^s` chip emits Ctrl('s') and background stays inert.
+    app.open_picker();
+    app.hover = None;
+    term.draw(|frame| crate::render::render(frame, &mut app, 0)).unwrap();
+    assert!(
+        app.hint_click.iter().any(|h| h.key == crate::app::HintKey::Ctrl('s')),
+        "picker ^s chip must emit HintKey::Ctrl('s')"
+    );
+
+    // Update notice reload button must also react to hover (AR#3073).
+    app.picker = None;
+    app.update_available = true;
+    app.update_dismissed = false;
+    app.hover = None;
+    term.draw(|frame| crate::render::render(frame, &mut app, 0)).unwrap();
+    let notice_base = term.backend().buffer().clone();
+    let (ur, us, _ue) = app.update_reload_click.expect("update reload button registered");
+    app.hover = Some((us, ur));
+    term.draw(|frame| crate::render::render(frame, &mut app, 0)).unwrap();
+    let notice_after = &term.backend().buffer()[(us, ur)];
+    let notice_before = &notice_base[(us, ur)];
+    assert!(
+        notice_after.bg != notice_before.bg || notice_after.modifier != notice_before.modifier,
+        "update notice reload button must highlight on hover"
+    );
 }

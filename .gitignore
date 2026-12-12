@@ -1,3 +1,4 @@
 /target/
 bin/pull-all
 bin/polygit
+.cargo/config.toml

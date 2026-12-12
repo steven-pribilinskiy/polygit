@@ -29,6 +29,14 @@ enum RepoSortKey {
 
 impl AppState {
     pub fn visible_indices(&self) -> Vec<usize> {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.visible_indices.clone();
+        }
+        let worktree_counts = if self.sort_column == SortColumn::Worktrees {
+            Some(self.build_worktree_counts())
+        } else {
+            None
+        };
         let filter = self.filter.as_ref().map(|filter| filter.to_lowercase());
         // A non-`@` name filter ranks results by fuzzy relevance (best first) like fzf; the `@`
         // status filter and the no-filter case keep the active column sort.
@@ -49,40 +57,65 @@ impl AppState {
             .enumerate()
             .filter_map(|(index, repo)| {
                 let state = repo.lock().unwrap();
-                if state.hidden || !self.status_filter.matches(&state.status) {
-                    return None;
-                }
-                // The Favorites status-filter is repo-level (favorite_key by absolute path).
-                if self.status_filter == StatusFilter::Favorites
-                    && !self.favorites.contains(&favorite_key(&state.path))
-                {
-                    return None;
-                }
-                // Branch-existence filter (`Ctrl+F`): a repo passes only once its bulk branch data
-                // has arrived AND matches — `None` (not yet fetched) is "not yet known to match",
-                // not "matches", so results only grow in as the background scan completes.
-                if let Some(name) = self.branch_filter.as_deref() {
-                    if !state.branches.as_ref().is_some_and(|branches| self.branch_filter_mode.matches(branches, name)) {
-                        return None;
-                    }
-                }
-                let score = match filter.as_deref() {
-                    None => Some(0),
-                    Some(needle) => match needle.strip_prefix('@') {
-                        Some(token) => Self::status_token_matches(&state, token).then_some(0),
-                        None => crate::fuzzy::fuzzy_match(&state.rel_path, needle)
-                            .map(|(score, _)| score),
-                    },
-                }?;
-                Some(RankedRepo {
-                    index,
-                    score,
-                    name_lower: state.rel_path.to_lowercase(),
-                    sort_key: self.repo_sort_key(&state),
-                })
+                self.rank_repo(index, &state, filter.as_deref(), worktree_counts.as_ref())
             })
             .collect();
-        if name_needle.is_some() {
+        self.sort_ranked(&mut scored, name_needle.is_some());
+        scored.into_iter().map(|ranked| ranked.index).collect()
+    }
+
+    pub(crate) fn build_worktree_counts(&self) -> HashMap<String, u32> {
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        for worktree in &self.worktrees {
+            *counts.entry(worktree.repo.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    fn rank_repo(
+        &self,
+        index: usize,
+        state: &RepoState,
+        filter: Option<&str>,
+        worktree_counts: Option<&HashMap<String, u32>>,
+    ) -> Option<RankedRepo> {
+        if state.hidden || !self.status_filter.matches(&state.status) {
+            return None;
+        }
+        // The Favorites status-filter is repo-level (favorite_key by absolute path).
+        if self.status_filter == StatusFilter::Favorites
+            && !self.favorites.contains(&state.favorite_key)
+        {
+            return None;
+        }
+        // Branch-existence filter (`Ctrl+F`): a repo passes only once its bulk branch data
+        // has arrived AND matches — `None` (not yet fetched) is "not yet known to match",
+        // not "matches", so results only grow in as the background scan completes.
+        if let Some(name) = self.branch_filter.as_deref()
+            && !state
+                .branches
+                .as_ref()
+                .is_some_and(|branches| self.branch_filter_mode.matches(branches, name))
+        {
+            return None;
+        }
+        let score = match filter {
+            None => Some(0),
+            Some(needle) => match needle.strip_prefix('@') {
+                Some(token) => Self::status_token_matches(state, token).then_some(0),
+                None => crate::fuzzy::fuzzy_match(&state.rel_path, needle).map(|(score, _)| score),
+            },
+        }?;
+        Some(RankedRepo {
+            index,
+            score,
+            name_lower: state.rel_path.to_lowercase(),
+            sort_key: self.repo_sort_key(state, worktree_counts),
+        })
+    }
+
+    fn sort_ranked(&self, scored: &mut [RankedRepo], use_fuzzy: bool) {
+        if use_fuzzy {
             // Rank by fuzzy score (best first), tie-break by name ascending.
             scored.sort_by(|left, right| {
                 right.score.cmp(&left.score).then_with(|| left.name_lower.cmp(&right.name_lower))
@@ -99,7 +132,136 @@ impl AppState {
                 primary.then_with(|| left.name_lower.cmp(&right.name_lower))
             });
         }
-        scored.into_iter().map(|ranked| ranked.index).collect()
+    }
+
+    /// Build the single-pass per-frame snapshot (`FrameCache`), locking each repo at most once.
+    pub fn build_frame_cache(&self) -> FrameCache {
+        let worktree_counts = self.build_worktree_counts();
+        let filter = self.filter.as_ref().map(|filter| filter.to_lowercase());
+        let name_needle = filter
+            .as_deref()
+            .filter(|needle| !needle.is_empty() && !needle.starts_with('@'));
+
+        let mut queued = 0usize;
+        let mut running = 0usize;
+        let mut updated = 0usize;
+        let mut up_to_date = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut no_upstream = 0usize;
+        let mut throttled = 0usize;
+        let mut max_name_len = 10usize;
+        let mut any_retryable = false;
+        let mut any_refetchable = false;
+        let mut has_worktrees = !self.worktrees_done;
+        let mut has_branches = !self.discovery_done;
+        let mut has_stashes = !self.discovery_done;
+        let mut fav_flags = vec![false; self.repos.len()];
+        let mut retry_flags = vec![false; self.repos.len()];
+        let mut refetch_flags = vec![false; self.repos.len()];
+        let mut scored: Vec<RankedRepo> = Vec::with_capacity(self.repos.len());
+
+        for (index, repo) in self.repos.iter().enumerate() {
+            let state = repo.lock().unwrap();
+            max_name_len = max_name_len.max(state.rel_path.len());
+            let is_retryable = state.status.is_retryable();
+            let is_refetchable = !state.status.is_running();
+            retry_flags[index] = is_retryable;
+            refetch_flags[index] = is_refetchable;
+            any_retryable |= is_retryable;
+            any_refetchable |= is_refetchable;
+            if self.favorites_first && self.favorites.contains(&state.favorite_key) {
+                fav_flags[index] = true;
+            }
+            if !has_worktrees && worktree_counts.contains_key(&state.name) {
+                has_worktrees = true;
+            }
+            if !has_branches {
+                has_branches = match state.details.as_ref() {
+                    None => true,
+                    Some(details) => details.branch_count > 1,
+                };
+            }
+            if !has_stashes {
+                has_stashes = match state.details.as_ref() {
+                    None => true,
+                    Some(details) => details.stash_count > 0,
+                };
+            }
+            if !state.hidden {
+                match &state.status {
+                    RepoStatus::Queued => queued += 1,
+                    RepoStatus::Running { .. } => running += 1,
+                    RepoStatus::Updated => updated += 1,
+                    RepoStatus::UpToDate => up_to_date += 1,
+                    RepoStatus::NoUpstream => no_upstream += 1,
+                    RepoStatus::Skipped => skipped += 1,
+                    RepoStatus::Throttled => throttled += 1,
+                    RepoStatus::Failed => failed += 1,
+                }
+            }
+            if let Some(ranked) =
+                self.rank_repo(index, &state, filter.as_deref(), Some(&worktree_counts))
+            {
+                scored.push(ranked);
+            }
+        }
+
+        self.sort_ranked(&mut scored, name_needle.is_some());
+        let visible_indices: Vec<usize> = scored.into_iter().map(|ranked| ranked.index).collect();
+        let visible_rows = self.rows_from_visible(&visible_indices, Some(&fav_flags));
+        let selected_row = visible_rows.get(self.selected).copied();
+        let selected_repo_index = match selected_row {
+            Some(ListRow::Repo { repo_idx, .. }) => Some(repo_idx),
+            _ => None,
+        };
+        let selected_repo_retryable = selected_repo_index.is_some_and(|idx| retry_flags[idx]);
+        let selected_repo_refetchable = selected_repo_index.is_some_and(|idx| refetch_flags[idx]);
+        let effective_columns = ColumnFlags {
+            status: self.columns.status,
+            ahead_behind: self.columns.ahead_behind,
+            dirty: self.columns.dirty,
+            last_commit: self.columns.last_commit,
+            worktrees: self.columns.worktrees && has_worktrees,
+            branches: self.columns.branches && has_branches,
+            stashes: self.columns.stashes && has_stashes,
+            pulled_commits: self.columns.pulled_commits && self.pulled_seen,
+            pulled_files: self.columns.pulled_files && self.pulled_seen,
+            pull_request: self.columns.pull_request,
+            favorite: self.columns.favorite,
+        };
+
+        FrameCache {
+            counts: (queued, running, updated, up_to_date, skipped, failed, no_upstream, throttled),
+            max_name_len,
+            effective_columns,
+            worktree_counts,
+            any_retryable,
+            any_refetchable,
+            visible_indices,
+            visible_rows,
+            selected_row,
+            selected_repo_index,
+            selected_repo_retryable,
+            selected_repo_refetchable,
+        }
+    }
+
+    pub fn begin_frame_cache(&mut self) {
+        self.frame_cache = Some(self.build_frame_cache());
+    }
+
+    pub fn end_frame_cache(&mut self) {
+        self.frame_cache = None;
+    }
+
+    /// Borrow the cached visible rows during a render frame (zero allocation), or compute live
+    /// outside of rendering.
+    pub fn cached_visible_rows(&self) -> std::borrow::Cow<'_, [ListRow]> {
+        match self.frame_cache.as_ref() {
+            Some(cache) => std::borrow::Cow::Borrowed(&cache.visible_rows),
+            None => std::borrow::Cow::Owned(self.visible_rows()),
+        }
     }
 
     /// Every branch name across ALL discovered repos (not just `visible_indices()`) that `mode`
@@ -148,7 +310,11 @@ impl AppState {
             .collect()
     }
 
-    fn repo_sort_key(&self, state: &RepoState) -> RepoSortKey {
+    fn repo_sort_key(
+        &self,
+        state: &RepoState,
+        worktree_counts: Option<&HashMap<String, u32>>,
+    ) -> RepoSortKey {
         match self.sort_column {
             SortColumn::Name => RepoSortKey::Text(state.rel_path.to_lowercase()),
             SortColumn::Branch => {
@@ -171,9 +337,11 @@ impl AppState {
                 RepoSortKey::Timestamp(state.details.as_ref().map_or(0, |d| d.commit_timestamp))
             }
             SortColumn::Worktrees => {
-                let count =
-                    self.worktrees.iter().filter(|worktree| worktree.repo == state.name).count();
-                RepoSortKey::Num(count as u32)
+                let count = match worktree_counts {
+                    Some(counts) => counts.get(&state.name).copied().unwrap_or(0),
+                    None => self.worktrees.iter().filter(|worktree| worktree.repo == state.name).count() as u32,
+                };
+                RepoSortKey::Num(count)
             }
             SortColumn::Branches => {
                 RepoSortKey::Num(state.details.as_ref().map_or(0, |d| d.branch_count))
@@ -199,24 +367,39 @@ impl AppState {
             }
             SortColumn::Favorite => {
                 // Favorited repos first (Asc) — keyed by absolute path, like `is_favorite`.
-                RepoSortKey::Bool(!self.favorites.contains(&favorite_key(&state.path)))
+                RepoSortKey::Bool(!self.favorites.contains(&state.favorite_key))
             }
         }
     }
 
     pub fn visible_rows(&self) -> Vec<ListRow> {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.visible_rows.clone();
+        }
         let visible = self.visible_indices();
+        self.rows_from_visible(&visible, None)
+    }
+
+    fn rows_from_visible(&self, visible: &[usize], fav_flags: Option<&[bool]>) -> Vec<ListRow> {
         // Favorites-first: pin a "★ Favorites" section at the top (favorited repos in sort order),
         // then render the rest of the views below with favorites excluded from their normal place.
-        let favorites = if self.favorites_first { self.favorite_visible(&visible) } else { Vec::new() };
+        let is_fav = |idx: usize| match fav_flags {
+            Some(flags) => flags.get(idx).copied().unwrap_or(false),
+            None => self.is_favorite(idx),
+        };
+        let favorites: Vec<usize> = if self.favorites_first {
+            visible.iter().copied().filter(|&idx| is_fav(idx)).collect()
+        } else {
+            Vec::new()
+        };
         let mut rows = Vec::new();
         let body_visible: Vec<usize> = if favorites.is_empty() {
-            visible
+            visible.to_vec()
         } else {
             rows.push(ListRow::FavoritesHeader);
             rows.extend(favorites.iter().map(|&repo_idx| ListRow::Repo { repo_idx, depth: 0 }));
             rows.push(ListRow::Spacer);
-            visible.into_iter().filter(|idx| !self.is_favorite(*idx)).collect()
+            visible.iter().copied().filter(|&idx| !is_fav(idx)).collect()
         };
         // Tree view wins when active; groups subdivide repos inside each folder (tree+groups).
         let body = if self.tree_active() {
@@ -387,6 +570,9 @@ impl AppState {
     }
 
     pub fn selected_row(&self) -> Option<ListRow> {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.selected_row;
+        }
         self.visible_rows().get(self.selected).copied()
     }
 

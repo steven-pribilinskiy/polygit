@@ -41,7 +41,7 @@ impl AppState {
         let mut collapsed_folders: Vec<String> = self.collapsed_folders.iter().cloned().collect();
         collapsed_folders.sort();
         use crate::persist as p;
-        p::save(&p::PersistedState {
+        p::save_async(p::PersistedState {
             version: p::SCHEMA_VERSION,
             agent: p::AgentPrefs {
                 claude_agent: self.claude_agent,
@@ -185,7 +185,7 @@ impl AppState {
             );
         }
         #[cfg(not(test))]
-        crate::cache::save(&self.status_cache);
+        crate::persist::save_status_cache_async(self.status_cache.clone());
     }
 
     pub fn flush_pr_cache(&mut self) {
@@ -201,7 +201,7 @@ impl AppState {
             );
         }
         #[cfg(not(test))]
-        crate::pr_cache::save(&self.pr_cache);
+        crate::persist::save_pr_cache_async(self.pr_cache.clone());
     }
 
     pub fn maybe_resolve_pr(&self, idx: usize, now: i64) -> Option<SharedRepoState> {

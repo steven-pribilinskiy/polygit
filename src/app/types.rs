@@ -915,7 +915,7 @@ pub enum Column {
 
 /// Which optional list columns are enabled. `#[serde(default)]` keeps older state files
 /// (missing newer fields) loadable instead of resetting every column.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColumnFlags {
     pub status: bool,
@@ -2175,6 +2175,9 @@ pub enum InfoAction {
     OpenPr,
     /// Copy text to the clipboard (a `⧉` button or a value).
     CopyText(String),
+    /// Copy the selected repo's preview log/diff (or path when empty) lazily on click, avoiding a
+    /// per-frame `join("\n")` allocation in `render_preview`.
+    CopyPreviewLog(usize),
     /// Expand/collapse a truncated field, keyed by its label (e.g. "Path").
     ToggleExpand(String),
     /// Switch the selected repo to the carried base branch and pull (the merged/gone-upstream
@@ -2439,6 +2442,7 @@ pub struct HoverTip {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HintKey {
     Char(char),
+    Ctrl(char),
     Enter,
     ShiftEnter,
     Tab,
@@ -2801,6 +2805,8 @@ pub struct RepoState {
     /// How many automatic throttle-backoff retries this repo has already had (capped).
     pub throttle_retries: u8,
     pub path: PathBuf,
+    /// Precomputed `favorite_key(&path)` so per-row renders and favorite filters don't allocate.
+    pub favorite_key: String,
     pub branch: Option<String>,
     /// Browsable https URL of the `origin` remote, discovered asynchronously.
     pub remote_url: Option<String>,
@@ -2971,6 +2977,7 @@ pub fn switch_title(base: &str, delete_branch: Option<&str>) -> String {
 impl RepoState {
     pub fn new(name: impl Into<String>, path: PathBuf) -> Self {
         let name = name.into();
+        let fav_key = favorite_key(&path);
         RepoState {
             rel_path: name.clone(),
             root: PathBuf::new(),
@@ -2979,6 +2986,7 @@ impl RepoState {
             index: 0,
             throttle_retries: 0,
             path,
+            favorite_key: fav_key,
             branch: None,
             remote_url: None,
             status: RepoStatus::Queued,

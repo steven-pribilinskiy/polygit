@@ -220,9 +220,17 @@ fn apply_hover(frame: &mut Frame, app: &AppState, palette: &crate::theme::Palett
     // The perf overlay is NOT handled here. It draws after this pass and `Clear`s its own cells,
     // which would reset anything applied to them — so it paints its own hover in
     // `render_perf_overlay`. A branch here would be a second source of truth that does nothing.
-    // An open header dropdown floats above every pane, so its rows win the hover first — the item
+    // The floating update notice sits above every pane and modal, so its buttons win hover first.
+    if let Some((row, start, end)) = app
+        .update_reload_click
+        .filter(|&(r, s, e)| contains(r, s, e))
+        .or_else(|| app.update_close_click.filter(|&(r, s, e)| contains(r, s, e)))
+    {
+        button_hits.push(row_rect(row, start, end));
+    }
+    // An open header dropdown floats above every pane, so its rows win the hover next — the item
     // under the cursor (and the `[x]` close button) get the standard soft button tint.
-    if app.dropdown.is_some() {
+    else if app.dropdown.is_some() {
         if let Some(&(row, start, end, _)) =
             app.dropdown_item_click.iter().find(|&&(r, s, e, _)| contains(r, s, e))
         {
@@ -657,6 +665,42 @@ fn apply_hover(frame: &mut Frame, app: &AppState, palette: &crate::theme::Palett
             } else {
                 hits.push(row_rect(row, start, end));
             }
+        }
+    } else if app.picker.is_some() {
+        // Folder picker modal: isolate hover to the picker's own close button, breadcrumbs,
+        // footer hints, and visible rows — never let hover bleed through to panes behind it.
+        if let Some((row, start, end)) =
+            app.picker_close_click.filter(|&(r, s, e)| contains(r, s, e))
+        {
+            button_hits.push(row_rect(row, start, end));
+        } else if let Some(hint) =
+            app.hint_click.iter().find(|h| contains(h.row, h.col_start, h.col_end))
+        {
+            for sibling in app.hint_click.iter().filter(|h| h.key == hint.key) {
+                button_hits.push(row_rect(sibling.row, sibling.col_start, sibling.col_end));
+            }
+        } else if let Some(&(row, start, end, _)) =
+            app.picker_crumbs_click.iter().find(|&&(r, s, e, _)| contains(r, s, e))
+        {
+            button_hits.push(row_rect(row, start, end));
+        } else if app.picker_rows_click.iter().any(|&(row, _)| row == hrow) {
+            hits.push(inner_row(app.picker_area));
+        }
+    } else if app.finder.is_some() {
+        // Find-repo modal: isolate hover to the finder's own close button, footer hints, and
+        // result rows — never let hover bleed through to panes behind it.
+        if let Some((row, start, end)) =
+            app.finder_close_click.filter(|&(r, s, e)| contains(r, s, e))
+        {
+            button_hits.push(row_rect(row, start, end));
+        } else if let Some(hint) =
+            app.hint_click.iter().find(|h| contains(h.row, h.col_start, h.col_end))
+        {
+            for sibling in app.hint_click.iter().filter(|h| h.key == hint.key) {
+                button_hits.push(row_rect(sibling.row, sibling.col_start, sibling.col_end));
+            }
+        } else if app.finder_rows_click.iter().any(|&(row, _)| row == hrow) {
+            hits.push(inner_row(app.finder_area));
         }
     } else {
         // No modal: hover follows the cursor across whatever panes rendered this frame (it's
@@ -1191,6 +1235,13 @@ fn render_perf_overlay(frame: &mut Frame, app: &mut AppState) {
         palette.faint,
         1,
     ));
+    // Deep-profiler self-overhead: microseconds, share of loop, and heap bytes in its popover.
+    let self_val = if perf.self_cost.is_empty() {
+        "     –      –".to_string()
+    } else {
+        format!("{:>5.0}u {:>5.1}%", perf.self_cost.p50(), perf.self_overhead_pct())
+    };
+    rows.push(("self".into(), self_val, palette.faint, 1));
 
     // A backlog is the tell that the loop is structurally behind, so it gets the same alarm colors
     // as the lag rather than being buried with the rates.
@@ -1316,6 +1367,13 @@ fn render_perf_overlay(frame: &mut Frame, app: &mut AppState) {
                     channel.peak / 1000.0,
                     channel.count,
                 ));
+                if label.trim() == "self" {
+                    text.push_str(&format!(
+                        "\nloop {:.2}% · heap {} bytes",
+                        app.perf.self_overhead_pct(),
+                        app.perf.memory_bytes(),
+                    ));
+                }
             }
             perf_tips.push((rect.y + 1 + drawn, text));
         }
@@ -1590,18 +1648,26 @@ pub fn render(frame: &mut Frame, app: &mut AppState, tick: u64) {
     // the repo page, and its bounds are the terminal, not the docked main area.
     app.frame_area = frame.area();
 
-    // Instrumented only while the perf overlay/report is on: an `Instant::now()` per pass is cheap,
-    // but a disabled session should pay nothing beyond the branch.
+    // Build ONE single-pass snapshot of counts, visible_rows, effective_columns, and worktree
+    // counts for this frame, then clear it after `apply_hover` so mutations/tests stay live.
+    let build_started = Instant::now();
+    app.begin_frame_cache();
+
+    // Always-on zero-alloc atomic timing runs even while the opt-in deep profiler is off.
     if !app.perf.enabled {
         render_widgets(frame, app, tick);
         render_tooltip(frame, app);
         let palette = app.palette();
         apply_palette(frame, &palette);
+        let hover_started = Instant::now();
         apply_hover(frame, app, &palette);
+        let hover_took = hover_started.elapsed();
+        app.end_frame_cache();
+        app.perf.light.record(crate::perf::LightStage::Hover, hover_took);
+        app.perf.light.record(crate::perf::LightStage::Render, build_started.elapsed());
         return;
     }
 
-    let build_started = Instant::now();
     render_widgets(frame, app, tick);
     render_tooltip(frame, app);
     let palette = app.palette();
@@ -1613,12 +1679,17 @@ pub fn render(frame: &mut Frame, app: &mut AppState, tick: u64) {
     let hover_started = Instant::now();
     apply_hover(frame, app, &palette);
     let hover_took = hover_started.elapsed();
+    app.end_frame_cache();
 
+    let build_took = build_started.elapsed();
+    app.perf.light.record(crate::perf::LightStage::Hover, hover_took);
+    app.perf.light.record(crate::perf::LightStage::Render, build_took);
+
+    let self_started = Instant::now();
     let area = frame.area();
     app.perf.cells = u32::from(area.width) * u32::from(area.height);
     app.perf.palette.record(palette_took);
     app.perf.hover.record(hover_took);
-    let build_took = build_started.elapsed();
     app.perf.last_build = build_took;
     app.perf.build.record(build_took);
 
@@ -1632,6 +1703,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState, tick: u64) {
     let overlay_took = overlay_started.elapsed();
     app.perf.last_overlay = overlay_took;
     app.perf.overlay_cost.record(overlay_took);
+    app.perf.record_self_overhead(self_started.elapsed());
 }
 
 /// Render the active dwell tooltip (a small bordered popup), placed by the floating engine relative
@@ -2044,7 +2116,7 @@ fn render_finder_overlay(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let mut footer: Vec<(String, Style, Option<HintKey>)> = Vec::new();
     footer.extend(footer_chip("enter", " open", HintKey::Enter));
     footer.push(footer_sep());
-    footer.extend(footer_chip("^s", &format!(" sort: {}", sort.label()), HintKey::Char('s')));
+    footer.extend(footer_chip("^s", &format!(" sort: {}", sort.label()), HintKey::Ctrl('s')));
     footer.push(footer_sep());
     footer.extend(footer_chip("esc", " close", HintKey::Esc));
     let size = (area.width.saturating_sub(8).clamp(40, 120), area.height.saturating_sub(4).max(8));
@@ -2066,7 +2138,7 @@ fn render_picker_overlay(frame: &mut Frame, app: &mut AppState, area: Rect) {
     let mut footer: Vec<(String, Style, Option<HintKey>)> = Vec::new();
     footer.extend(footer_chip("enter", " open/select", HintKey::Enter));
     footer.push(footer_sep());
-    footer.extend(footer_chip("^s", " select folder", HintKey::Char('s')));
+    footer.extend(footer_chip("^s", " select folder", HintKey::Ctrl('s')));
     footer.push(footer_sep());
     footer.extend(footer_chip("esc", " cancel", HintKey::Esc));
     let size = (area.width.saturating_sub(8).clamp(40, 110), area.height.saturating_sub(4).max(10));

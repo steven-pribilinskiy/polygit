@@ -18,6 +18,25 @@ mod state;
 mod tests;
 
 /// The overall application state, shared between the async worker tasks and the UI.
+/// Per-frame snapshot built once at the start of `render::render` and cleared right after
+/// `apply_hover`. Collapses ~30 redundant O(N) repo-lock scans and ~25 O(N log N) `visible_rows()`
+/// sorts per frame into ONE single pass over `AppState::repos`.
+#[derive(Debug)]
+pub struct FrameCache {
+    pub counts: (usize, usize, usize, usize, usize, usize, usize, usize),
+    pub max_name_len: usize,
+    pub effective_columns: ColumnFlags,
+    pub worktree_counts: std::collections::HashMap<String, u32>,
+    pub any_retryable: bool,
+    pub any_refetchable: bool,
+    pub visible_indices: Vec<usize>,
+    pub visible_rows: Vec<ListRow>,
+    pub selected_row: Option<ListRow>,
+    pub selected_repo_index: Option<usize>,
+    pub selected_repo_retryable: bool,
+    pub selected_repo_refetchable: bool,
+}
+
 pub struct AppState {
     /// Repos in alphabetical order.
     pub repos: Vec<SharedRepoState>,
@@ -397,8 +416,12 @@ pub struct AppState {
     pub button_hover_style: ButtonHoverStyle,
     /// Background tone for the active palette (surface only), independent of `Contrast`.
     pub background: Background,
-    /// Whether the terminal background was detected as dark at startup (resolves `Theme::Auto`).
+    /// Whether the terminal's background is dark (resolves `Theme::Auto`). Read at startup and kept
+    /// current while running by `terminal_input::TerminalInput`.
     pub auto_dark: bool,
+    /// Which signal decided `auto_dark` — shown in the Theme row's tooltip so a fallback guess is
+    /// never mistaken for a live terminal observation.
+    pub auto_source: tuilith::background::Source,
     /// Whether the settings modal (`,`) is open.
     pub show_settings: bool,
     /// Selected (global) row in the settings modal — see `SETTINGS_TABS` for the row order.
@@ -796,6 +819,8 @@ pub struct AppState {
     /// stable: a retry/refetch (which clears `pull_result` at pull start, then resets it) no longer
     /// flickers the column in and back out. Runtime-only, fresh per launch.
     pub pulled_seen: bool,
+    /// Per-frame render cache (set at the start of `render::render` and cleared at its end).
+    pub(crate) frame_cache: Option<FrameCache>,
 }
 
 /// The PR viewer modal's state: which repo+PR it shows, the data (None while loading), the remote
@@ -1074,6 +1099,7 @@ impl AppState {
             button_hover_style: persisted.theming.button_hover_style,
             background: crate::persist::resolve_background(persisted.theming.background, persisted.theming.contrast),
             auto_dark,
+            auto_source: tuilith::background::Source::Nobody,
             show_settings: false,
             settings_selected: 0,
             settings_on_header: None,
@@ -1271,6 +1297,7 @@ impl AppState {
             author_cache: crate::author_cache::load(),
             pr_pass_spawned: false,
             pulled_seen: false,
+            frame_cache: None,
         }
     }
 }

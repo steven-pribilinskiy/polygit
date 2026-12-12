@@ -28,6 +28,9 @@ impl AppState {
     }
 
     pub fn counts(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.counts;
+        }
         let mut queued = 0;
         let mut running = 0;
         let mut updated = 0;
@@ -102,10 +105,16 @@ impl AppState {
     }
 
     pub fn selected_repo_retryable(&self) -> bool {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.selected_repo_retryable;
+        }
         self.selected_status_matches(RepoStatus::is_retryable)
     }
 
     pub fn selected_repo_refetchable(&self) -> bool {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.selected_repo_refetchable;
+        }
         self.selected_status_matches(|status| !status.is_running())
     }
 
@@ -130,12 +139,18 @@ impl AppState {
     }
 
     pub fn any_retryable(&self) -> bool {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.any_retryable;
+        }
         self.repos
             .iter()
             .any(|repo| repo.lock().unwrap().status.is_retryable())
     }
 
     pub fn any_refetchable(&self) -> bool {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.any_refetchable;
+        }
         self.repos
             .iter()
             .any(|repo| !repo.lock().unwrap().status.is_running())
@@ -201,6 +216,12 @@ impl AppState {
             mnemonic: '0',
             enabled: true,
         });
+        rows.push(DropdownItem {
+            label: "disable & free profiler".to_string(),
+            on: false,
+            mnemonic: 'x',
+            enabled: true,
+        });
         rows
     }
 
@@ -223,8 +244,11 @@ impl AppState {
             self.perf.graph.rows = GraphPrefs::HEIGHTS[index - corners - metrics - windows];
         } else if index == corners + metrics + windows + heights {
             self.perf.placement.default_corner = self.perf.placement.corner;
-        } else {
+        } else if index == corners + metrics + windows + heights + 1 {
             self.perf.placement.reset();
+        } else {
+            self.perf.reset_deep();
+            return true;
         }
         self.save_state();
         // Stay open: picking a corner and then a window is the common case, and a menu that closes

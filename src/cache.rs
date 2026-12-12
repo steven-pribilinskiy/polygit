@@ -84,11 +84,8 @@ pub fn save(cache: &StatusCache) {
     let Some(path) = cache_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(contents) = serde_json::to_string_pretty(cache) {
-        let _ = std::fs::write(&path, contents);
+        crate::persist::atomic_write(&path, &contents);
     }
 }
 

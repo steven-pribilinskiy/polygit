@@ -376,12 +376,19 @@ impl Explorer {
             }
         }
         let shared = std::sync::Arc::clone(&self.dir_sizes);
-        std::thread::spawn(move || {
+        let work = move || {
             for path in dirs {
                 let total = dir_size_bounded(&path);
                 shared.lock().unwrap().insert(path, Some(total));
             }
-        });
+        };
+        // Prefer Tokio's bounded blocking pool (avoids short-lived OS thread churn / VMA growth
+        // under rapid directory navigation); fall back to a thread only outside a runtime (tests).
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else {
+            std::thread::spawn(work);
+        }
     }
 
     /// Set the sort key: same key flips direction; a new key selects it ascending. Re-sorts (flat) or
@@ -924,9 +931,16 @@ const PREVIEW_MAX_BYTES: usize = 512 * 1024;
 /// unreadable file returns a single placeholder line with `highlight = false`. Oversized files are
 /// truncated to `PREVIEW_MAX_BYTES`.
 fn load_preview(path: &Path) -> (Vec<String>, bool) {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::Read;
+    // Read at most PREVIEW_MAX_BYTES + 1 bytes so opening a huge (e.g. multi-GB) file never
+    // pulls the whole file into memory on the UI thread just to truncate it.
+    let Ok(file) = std::fs::File::open(path) else {
         return (vec!["(can't read file)".to_string()], false);
     };
+    let mut bytes = Vec::new();
+    if file.take((PREVIEW_MAX_BYTES + 1) as u64).read_to_end(&mut bytes).is_err() {
+        return (vec!["(can't read file)".to_string()], false);
+    }
     if crate::highlight::looks_binary(&bytes) {
         return (vec!["(binary file)".to_string()], false);
     }
@@ -1297,6 +1311,24 @@ mod tests {
         assert_eq!(names, vec!["alpha.txt", "sub", "zeta.txt"]);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn load_preview_truncates_oversized_files_without_truncating_small_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.txt");
+        std::fs::write(&small, "hello\nworld\n").unwrap();
+        let (lines, hl) = load_preview(&small);
+        assert!(hl);
+        assert_eq!(lines, vec!["hello", "world"]);
+
+        let big = dir.path().join("big.log");
+        let payload = "a".repeat(PREVIEW_MAX_BYTES + 4096);
+        std::fs::write(&big, payload).unwrap();
+        let (lines, hl) = load_preview(&big);
+        assert!(hl);
+        assert_eq!(lines.last().map(String::as_str), Some("… (truncated)"));
+        assert_eq!(lines[0].len(), PREVIEW_MAX_BYTES);
+    }
 }
 
 #[cfg(test)]
@@ -1316,7 +1348,8 @@ mod float_tests {
         let big = Rect { x: 0, y: 0, width: 160, height: 48 };
         let small = Rect { x: 0, y: 0, width: 50, height: 14 };
 
-        let mut explorer = Explorer::open(std::path::PathBuf::from("/tmp"), prefs());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut explorer = Explorer::open(tmp.path().to_path_buf(), prefs());
         explorer.mode = SurfaceMode::Floating;
         explorer.move_floating_to(90, 20, big);
         let before = explorer.float_rect(big);
@@ -1330,8 +1363,9 @@ mod float_tests {
     #[test]
     fn re_opening_restores_the_geometry_rather_than_reseeding_it() {
         let bounds = Rect { x: 0, y: 0, width: 160, height: 48 };
+        let tmp = tempfile::tempdir().unwrap();
 
-        let mut explorer = Explorer::open(std::path::PathBuf::from("/tmp"), prefs());
+        let mut explorer = Explorer::open(tmp.path().to_path_buf(), prefs());
         explorer.mode = SurfaceMode::Floating;
         explorer.move_floating_to(70, 15, bounds);
         explorer.resize_floating_to(140, 40, bounds);
@@ -1347,7 +1381,7 @@ mod float_tests {
             ..prefs()
         };
 
-        let mut reopened = Explorer::open(std::path::PathBuf::from("/tmp"), stored);
+        let mut reopened = Explorer::open(tmp.path().to_path_buf(), stored);
         reopened.mode = SurfaceMode::Floating;
         assert_eq!(reopened.float_rect(bounds), placed, "re-opening lands where it was left");
     }
@@ -1357,12 +1391,13 @@ mod float_tests {
     /// to have run first. Drive it at every extreme and require no panic.
     #[test]
     fn resizing_never_underflows_however_cramped_the_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
         for bounds in [
             Rect { x: 0, y: 0, width: 160, height: 48 },
             Rect { x: 0, y: 0, width: 10, height: 4 },
             Rect { x: 0, y: 0, width: 1, height: 1 },
         ] {
-            let mut explorer = Explorer::open(std::path::PathBuf::from("/tmp"), prefs());
+            let mut explorer = Explorer::open(tmp.path().to_path_buf(), prefs());
             explorer.mode = SurfaceMode::Floating;
             explorer.move_floating_to(100_000, 100_000, bounds);
             explorer.resize_floating_to(0, 0, bounds);

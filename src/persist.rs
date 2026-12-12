@@ -740,19 +740,167 @@ pub fn load() -> PersistedState {
     parse(legacy.as_deref().unwrap_or("{}"))
 }
 
-/// Persist UI state, best-effort (errors are ignored).
+/// Write `contents` to `path` via a sibling temp file + atomic rename so a concurrent reader
+/// (or a crash mid-write) never observes a half-written JSON file.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn atomic_write(path: &std::path::Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, contents).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let _ = std::fs::write(path, contents);
+}
+
+/// Persist UI state synchronously, best-effort (errors are ignored).
 /// (Unused in the test profile — `AppState::save_state` is stubbed out there.)
 #[cfg_attr(test, allow(dead_code))]
 pub fn save(state: &PersistedState) {
     let Some(path) = state_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(contents) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(&path, contents);
+        atomic_write(&path, &contents);
     }
+}
+
+/// Latest-wins coalescing write slots for the single background persistence thread.
+///
+/// Rapid UI toggles (splitter drags, column/setting clicks, fold toggles) overwrite the pending
+/// slot in O(1) without touching disk or running JSON serialization on the input/render thread.
+/// A single long-lived background worker drains the latest snapshot (zero thread churn — safe
+/// under Linux `vm.max_map_count`), and [`flush_sync`] blocks on exit/reload until every queued
+/// write has landed on disk.
+#[derive(Default)]
+struct PendingWrites {
+    state: Option<PersistedState>,
+    status_cache: Option<crate::cache::StatusCache>,
+    pr_cache: Option<crate::pr_cache::PrCache>,
+    /// Incremented on every enqueue; `flushed_gen` catches up once the worker finishes writing.
+    enqueued_gen: u64,
+    flushed_gen: u64,
+}
+
+impl PendingWrites {
+    fn has_work(&self) -> bool {
+        self.state.is_some() || self.status_cache.is_some() || self.pr_cache.is_some()
+    }
+}
+
+struct PersistWorker {
+    pending: std::sync::Mutex<PendingWrites>,
+    notify: std::sync::Condvar,
+    flushed: std::sync::Condvar,
+}
+
+impl PersistWorker {
+    fn spawn(
+        write_state: fn(&PersistedState),
+        write_status: fn(&crate::cache::StatusCache),
+        write_pr: fn(&crate::pr_cache::PrCache),
+    ) -> std::sync::Arc<Self> {
+        let worker = std::sync::Arc::new(Self {
+            pending: std::sync::Mutex::new(PendingWrites::default()),
+            notify: std::sync::Condvar::new(),
+            flushed: std::sync::Condvar::new(),
+        });
+        let bg = std::sync::Arc::clone(&worker);
+        let _ = std::thread::Builder::new().name("polygit-persist".into()).spawn(move || {
+            loop {
+                let (target_gen, state, status_cache, pr_cache) = {
+                    let mut guard = bg.pending.lock().unwrap();
+                    while !guard.has_work() {
+                        guard = bg.notify.wait(guard).unwrap();
+                    }
+                    (
+                        guard.enqueued_gen,
+                        guard.state.take(),
+                        guard.status_cache.take(),
+                        guard.pr_cache.take(),
+                    )
+                };
+                if let Some(state) = state {
+                    write_state(&state);
+                }
+                if let Some(cache) = status_cache {
+                    write_status(&cache);
+                }
+                if let Some(cache) = pr_cache {
+                    write_pr(&cache);
+                }
+                let mut guard = bg.pending.lock().unwrap();
+                if target_gen > guard.flushed_gen {
+                    guard.flushed_gen = target_gen;
+                }
+                bg.flushed.notify_all();
+            }
+        });
+        worker
+    }
+
+    fn enqueue_state(&self, state: PersistedState) {
+        let mut guard = self.pending.lock().unwrap();
+        guard.state = Some(state);
+        guard.enqueued_gen += 1;
+        self.notify.notify_one();
+    }
+
+    fn enqueue_status_cache(&self, cache: crate::cache::StatusCache) {
+        let mut guard = self.pending.lock().unwrap();
+        guard.status_cache = Some(cache);
+        guard.enqueued_gen += 1;
+        self.notify.notify_one();
+    }
+
+    fn enqueue_pr_cache(&self, cache: crate::pr_cache::PrCache) {
+        let mut guard = self.pending.lock().unwrap();
+        guard.pr_cache = Some(cache);
+        guard.enqueued_gen += 1;
+        self.notify.notify_one();
+    }
+
+    fn flush_sync(&self) {
+        let mut guard = self.pending.lock().unwrap();
+        let target = guard.enqueued_gen;
+        while guard.flushed_gen < target {
+            guard = self.flushed.wait(guard).unwrap();
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn global_worker() -> &'static std::sync::Arc<PersistWorker> {
+    static WORKER: std::sync::OnceLock<std::sync::Arc<PersistWorker>> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| PersistWorker::spawn(save, crate::cache::save, crate::pr_cache::save))
+}
+
+/// Queue `state` for coalesced background persistence (never blocks the main event loop).
+#[cfg_attr(test, allow(dead_code))]
+pub fn save_async(state: PersistedState) {
+    global_worker().enqueue_state(state);
+}
+
+/// Queue the status cache for coalesced background persistence.
+#[cfg_attr(test, allow(dead_code))]
+pub fn save_status_cache_async(cache: crate::cache::StatusCache) {
+    global_worker().enqueue_status_cache(cache);
+}
+
+/// Queue the PR cache for coalesced background persistence.
+#[cfg_attr(test, allow(dead_code))]
+pub fn save_pr_cache_async(cache: crate::pr_cache::PrCache) {
+    global_worker().enqueue_pr_cache(cache);
+}
+
+/// Block until every queued background persistence write has landed on disk (called on exit/reload).
+#[cfg_attr(test, allow(dead_code))]
+pub fn flush_sync() {
+    global_worker().flush_sync();
 }
 
 #[cfg(test)]
@@ -946,5 +1094,44 @@ mod tests {
         let state = parse(r#"{"version":1,"perf":{"graph":{"window_secs":65000}}}"#);
         assert_eq!(state.perf.graph.window_secs, 65_000, "loaded as written");
         assert!(state.perf.graph.seconds() <= crate::perf::Series::MAX_SECONDS);
+    }
+
+    #[test]
+    fn atomic_write_writes_cleanly_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state-v3.json");
+        atomic_write(&target, r#"{"version":1}"#);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"version":1}"#);
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "temp file must be renamed away, not left behind");
+    }
+
+    #[test]
+    fn persist_worker_coalesces_burst_and_flushes_latest_synchronously() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static LAST_VER: AtomicU32 = AtomicU32::new(0);
+        static WRITE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+        fn mock_state(state: &PersistedState) {
+            // Brief yield so a rapid burst coalesces inside `PendingWrites`.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            LAST_VER.store(state.version, Ordering::SeqCst);
+            WRITE_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        fn noop_status(_: &crate::cache::StatusCache) {}
+        fn noop_pr(_: &crate::pr_cache::PrCache) {}
+
+        LAST_VER.store(0, Ordering::SeqCst);
+        WRITE_COUNT.store(0, Ordering::SeqCst);
+        let worker = PersistWorker::spawn(mock_state, noop_status, noop_pr);
+        for v in 1..=30 {
+            worker.enqueue_state(PersistedState { version: v, ..PersistedState::default() });
+        }
+        worker.flush_sync();
+        assert_eq!(LAST_VER.load(Ordering::SeqCst), 30, "latest snapshot must win");
+        assert!(
+            WRITE_COUNT.load(Ordering::SeqCst) < 30,
+            "burst writes must coalesce instead of writing all 30 snapshots"
+        );
     }
 }

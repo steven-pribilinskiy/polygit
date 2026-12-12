@@ -26,7 +26,7 @@ impl AppState {
             return None;
         }
         let row_idx = (row - area.y) as usize + self.list_offset;
-        let rows = self.visible_rows();
+        let rows = self.cached_visible_rows();
         // The scroll area holds only repo/header/spacer rows now (the Result/Errors summary is a
         // pinned footer, hit-tested separately below).
         if row_idx < rows.len() {
@@ -51,7 +51,7 @@ impl AppState {
         {
             return None;
         }
-        let rows = self.visible_rows();
+        let rows = self.cached_visible_rows();
         match row - area.y {
             1 => Some(rows.len()),                              // the "Result" summary line
             3 if self.has_errors() => Some(rows.len() + 1),     // the "Errors" line

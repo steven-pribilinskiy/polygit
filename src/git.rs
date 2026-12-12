@@ -634,8 +634,6 @@ pub fn normalize_remote_url(raw: &str) -> Option<String> {
     Some(https.strip_suffix(".git").unwrap_or(&https).to_string())
 }
 
-/// Clone `url` into `dest` (which must not already exist). Creates the parent directory first.
-
 /// Reconnect a moved repo and its worktrees. Passing each worktree's NEW path is what makes this
 /// work in both directions at once — git's own documentation is explicit that when the main
 /// worktree and its linked worktrees have all been moved manually, running `repair` in the main

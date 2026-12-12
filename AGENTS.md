@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `polygit` is an interactive multi-repo `git pull` dashboard: a Rust/ratatui TUI that recursively discovers every git repo under a directory and pulls them in parallel with live per-repo logs. Repos can be viewed flat, grouped (`groups.json`), or as a collapsible directory tree (or tree+groups). The Rust build is the only implementation (an old bash original, `polygit-repos`, was removed once `src/plain.rs` superseded it — it lives on in git history).
 
-Stack: Rust (stable) · ratatui 0.29 · crossterm 0.28 (event-stream) · tokio · clap · anyhow.
+Stack: Rust (stable) · ratatui 0.30 · crossterm 0.29 (output, raw mode, key types — input is read by `tuilith::input`) · tokio · clap · anyhow.
 
 ## Commands
 

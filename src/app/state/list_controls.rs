@@ -33,7 +33,7 @@ impl AppState {
     pub fn is_favorite(&self, repo_idx: usize) -> bool {
         self.repos
             .get(repo_idx)
-            .is_some_and(|repo| self.favorites.contains(&favorite_key(&repo.lock().unwrap().path)))
+            .is_some_and(|repo| self.favorites.contains(&repo.lock().unwrap().favorite_key))
     }
 
     pub fn toggle_favorite(&mut self, repo_idx: usize) {
@@ -64,10 +64,6 @@ impl AppState {
 
     pub fn has_favorites(&self) -> bool {
         !self.favorites.is_empty()
-    }
-
-    pub(super) fn favorite_visible(&self, visible: &[usize]) -> Vec<usize> {
-        visible.iter().copied().filter(|&idx| self.is_favorite(idx)).collect()
     }
 
     pub fn begin_filter_input(&mut self) {
@@ -260,6 +256,9 @@ impl AppState {
     }
 
     pub fn effective_columns(&self) -> ColumnFlags {
+        if let Some(cache) = self.frame_cache.as_ref() {
+            return cache.effective_columns;
+        }
         ColumnFlags {
             status: self.columns.status,
             ahead_behind: self.columns.ahead_behind,

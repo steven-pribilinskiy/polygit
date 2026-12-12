@@ -179,39 +179,25 @@ pub(crate) fn render_preview(frame: &mut Frame, app: &mut AppState, area: Rect, 
         max_button_spans(app, Pane::Result, area.y, area.x + area.width.saturating_sub(1));
     let mut top_spans: Vec<Span<'static>> = Vec::new();
     // A `⧉` copy button copies the repo's log when it has output, otherwise the repo path — so it's
-    // always useful (an up-to-date repo's log is empty). Same clipboard handler as the info Path copy.
+    // always useful (an up-to-date repo's log is empty). Joining is deferred to click time via
+    // `InfoAction::CopyPreviewLog` so idle/hover frames don't clone and join the log every tick.
     let showing_repo_log = selected_repo.is_some()
         && !overlay
         && selected_group.is_none()
         && selected_folder.is_none();
-    if showing_repo_log {
-        let log_text = content_lines.join("\n");
-        let copy_text = if log_text.trim().is_empty() {
-            selected_repo
-                .map(|idx| app.repos[idx].lock().unwrap().path.display().to_string())
-                .unwrap_or_default()
-        } else {
-            log_text
-        };
-        if !copy_text.is_empty() {
-            // The copy button follows the icon set (⧉ in Unicode mode, 📋 in emoji mode). Its
-            // hotspot is padded a column wider than the glyph on each side, but without widening
-            // the rendered gap around the ` · ` separator (no new space touches the dot, no double
-            // space): the trailing pad reuses the separator's own leading space, and only a leading
-            // pad (before the glyph) is newly rendered — mirroring the maximize button's treatment.
-            let glyph = app.icons().copy;
-            let glyph_w = super::icon_cols(glyph);
-            let sep_start = copy_end.saturating_sub(2); // ` · ` separator = 3 cols
-            let col_start = sep_start.saturating_sub(glyph_w);
-            let hot_start = col_start.saturating_sub(1); // leading pad column
-            top_spans.push(Span::raw(" "));
-            top_spans.push(super::icon_span(
-                glyph,
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ));
-            top_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-            app.info_click.push((area.y, hot_start, sep_start + 1, InfoAction::CopyText(copy_text)));
-        }
+    if let Some(repo_idx) = selected_repo.filter(|_| showing_repo_log) {
+        let glyph = app.icons().copy;
+        let glyph_w = super::icon_cols(glyph);
+        let sep_start = copy_end.saturating_sub(2); // ` · ` separator = 3 cols
+        let col_start = sep_start.saturating_sub(glyph_w);
+        let hot_start = col_start.saturating_sub(1); // leading pad column
+        top_spans.push(Span::raw(" "));
+        top_spans.push(super::icon_span(
+            glyph,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+        top_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        app.info_click.push((area.y, hot_start, sep_start + 1, InfoAction::CopyPreviewLog(repo_idx)));
     }
     top_spans.push(max_spans[0].clone());
     top_spans.push(max_spans[1].clone());

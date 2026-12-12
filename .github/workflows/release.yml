@@ -77,6 +77,10 @@ jobs:
       - name: Add Rust target
         run: rustup update stable && rustup target add ${{ matrix.target }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-${{ hashFiles('Cargo.toml', 'tui-pick/Cargo.toml') }}
+
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
