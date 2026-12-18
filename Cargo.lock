@@ -1253,9 +1253,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.0"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memmem"
@@ -2690,10 +2690,11 @@ dependencies = [
 [[package]]
 name = "tuilith"
 version = "0.1.0"
-source = "git+https://github.com/aylith-labs/tuilith#a29fdd17c10490d2d131e3234d91172095b8d4ba"
+source = "git+https://github.com/aylith-labs/tuilith?rev=a62bb898b6f6e057754e303447cc662af58f5ae7#a62bb898b6f6e057754e303447cc662af58f5ae7"
 dependencies = [
  "crossterm",
  "inventory",
+ "memchr",
  "ratatui",
 ]
 
